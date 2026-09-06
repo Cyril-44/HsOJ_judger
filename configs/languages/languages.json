@@ -1,0 +1,25 @@
+{
+  "go": {
+    "name": "Go",
+    "source_extensions": [".go"],
+    "compile": ["go", "build", "-trimpath", "-o", "{output}", "{source}"],
+    "run": ["{binary}"]
+  },
+  "cpp": {
+    "name": "C++",
+    "source_extensions": [".cpp", ".cc", ".cxx"],
+    "compile": ["g++", "-std=c++17", "-O2", "-pipe", "-o", "{output}", "{source}"],
+    "run": ["{binary}"]
+  },
+  "c": {
+    "name": "C",
+    "source_extensions": [".c"],
+    "compile": ["gcc", "-std=c11", "-O2", "-pipe", "-o", "{output}", "{source}"],
+    "run": ["{binary}"]
+  },
+  "python": {
+    "name": "Python",
+    "source_extensions": [".py"],
+    "run": ["python3", "{source}"]
+  }
+}

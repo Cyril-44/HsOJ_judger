@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HS OJ judge job",
+  "type": "object",
+  "required": ["id", "problem_id", "language", "source", "tests"],
+  "properties": {
+    "id": {"type": "string", "minLength": 1},
+    "problem_id": {"type": "string", "minLength": 1},
+    "problem_type": {"type": "string", "enum": ["standard", "special_judge", "output_only", "interactive"]},
+    "language": {"type": "string", "minLength": 1},
+    "source": {"type": "string"},
+    "entrypoint": {"type": "string"},
+    "tests": {"type": "array", "items": {"$ref": "#/$defs/test"}},
+    "limits": {"$ref": "#/$defs/limits"},
+    "checker": {"$ref": "#/$defs/checker"},
+    "metadata": {"type": "object"}
+  },
+  "$defs": {
+    "test": {
+      "type": "object",
+      "required": ["id", "input"],
+      "properties": {
+        "id": {"type": "string"},
+        "input": {"type": "string"},
+        "expected_output": {"type": "string"}
+      }
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "cpu_ms": {"type": "integer", "minimum": 1},
+        "memory_bytes": {"type": "integer", "minimum": 0},
+        "output_bytes": {"type": "integer", "minimum": 0},
+        "processes": {"type": "integer", "minimum": 1},
+        "wall_ms": {"type": "integer", "minimum": 1}
+      }
+    },
+    "checker": {
+      "type": "object",
+      "properties": {
+        "kind": {"type": "string"},
+        "command": {"type": "string"}
+      }
+    }
+  }
+}
