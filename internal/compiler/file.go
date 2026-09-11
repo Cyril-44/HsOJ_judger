@@ -334,9 +334,9 @@ func compileLimits(l judge.Limits) sandbox.Limits {
 
 func compileEnvironment(def Language) []string {
 	if def.Extension == ".go" || strings.EqualFold(def.Name, "go") {
-		return []string{"HOME=/oj", "GOCACHE=/oj/.gocache", "GOPATH=/oj/.gopath", "GOPROXY=off", "GOTOOLCHAIN=local"}
+		return []string{"HOME=/oj", "GOCACHE=/oj/.gocache", "GOPATH=/oj/.gopath", "GOPROXY=off", "GOTOOLCHAIN=local", "PATH=/usr/bin:/bin"}
 	}
-	return []string{"HOME=/oj"}
+	return []string{"HOME=/oj", "PATH=/usr/bin:/bin"}
 }
 
 func copyIntoWorkspace(source, workspace, name string) (string, error) {

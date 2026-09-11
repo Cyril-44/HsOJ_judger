@@ -198,7 +198,7 @@ func runInteractiveCase(ctx context.Context, request Request, cfg judge.Interact
 			Command: sandbox.Command{
 				Program: userProgram, Args: userArgs, Dir: userDir, Limits: limits,
 				StderrPath: userStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
-				Mounts: []sandbox.Mount{{Host: filepath.Dir(userProgram), Container: filepath.Dir(userProgram), ReadOnly: true}},
+				Mounts: []sandbox.Mount{{Host: userDir, Container: userDir, ReadOnly: true}},
 			},
 		},
 		{

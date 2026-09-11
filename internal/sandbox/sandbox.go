@@ -451,7 +451,10 @@ type IsolateRunner struct {
 	Binary      string
 	BoxIDBase   int
 	Environment []string
-	boxes       chan int
+	// Taskset is the absolute path of taskset(1). Isolate 2.x has no CPU
+	// pinning flag, so a leased CPU is applied by wrapping the invocation.
+	Taskset string
+	boxes   chan int
 }
 
 func NewIsolateRunner(binary string, boxBase int) *IsolateRunner {
@@ -462,7 +465,11 @@ func NewIsolateRunner(binary string, boxBase int) *IsolateRunner {
 	for i := 0; i < 16; i++ {
 		boxes <- boxBase + i
 	}
-	return &IsolateRunner{Binary: binary, BoxIDBase: boxBase, boxes: boxes}
+	runner := &IsolateRunner{Binary: binary, BoxIDBase: boxBase, boxes: boxes}
+	if path, err := exec.LookPath("taskset"); err == nil {
+		runner.Taskset = path
+	}
+	return runner
 }
 
 func (IsolateRunner) Name() string { return "isolate" }
@@ -490,12 +497,20 @@ func (r *IsolateRunner) Run(ctx context.Context, c Command) Result {
 		cancel()
 		r.releaseBox(box)
 	}()
-	preCleanCtx, preCleanCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	_ = r.cleanupBox(preCleanCtx, box)
-	preCleanCancel()
+	// isolate --cleanup removes the box directory and cgroup entirely, so every
+	// run must re-create them; a run on a missing box fails outright.
+	prepCtx, prepCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = r.cleanupBox(prepCtx, box)
+	if err := r.initBox(prepCtx, box); err != nil {
+		prepCancel()
+		return Result{SandboxError: true, Err: fmt.Errorf("isolate box init failed: %w", err)}
+	}
+	prepCancel()
 	args := []string{
-		"--cg", "--box-id=" + strconv.Itoa(box), "--no-cg-timing", "--silent",
-		"--processes=" + strconv.Itoa(processLimit(c)), "--mem=" + strconv.FormatInt(memoryLimit(c)>>10, 10),
+		"--cg", "--box-id=" + strconv.Itoa(box), "--silent",
+		"--processes=" + strconv.Itoa(processLimit(c)),
+		"--cg-mem=" + strconv.FormatInt(memoryLimit(c)>>10, 10),
+		"--mem=" + strconv.FormatInt(addressSpaceLimit(c)>>10, 10),
 	}
 	if c.Limits.Wall > 0 {
 		args = append(args, "--wall-time="+seconds(c.Limits.Wall))
@@ -513,34 +528,41 @@ func (r *IsolateRunner) Run(ctx context.Context, c Command) Result {
 		}
 	}
 	workspace := c.Dir
-	for _, mount := range c.Mounts {
-		if mount.Host != "" {
-			mode := os.FileMode(0777)
-			if mount.ReadOnly {
-				mode = 0711
-			}
-			if err := os.Chmod(mount.Host, mode); err != nil {
+	// isolate cannot create bind-mount points nested inside other mounts (its
+	// default /tmp is a fresh tmpfs), so every custom mount is exposed at a
+	// synthetic top-level path; program and argument paths are remapped to
+	// match. isolate rules are --dir=<inside>=<outside> and read-only is the
+	// default (there is no "ro" option suffix).
+	mounts := make([]Mount, len(c.Mounts))
+	for i, mount := range c.Mounts {
+		mounts[i] = mount
+		if mount.Host == "" || mount.Container == "" {
+			continue
+		}
+		mounts[i].Container = "/ojm" + strconv.Itoa(i)
+		if err := os.Chmod(mount.Host, 0711); err != nil {
+			return Result{SandboxError: true, Err: errors.New("prepare sandbox mount failed")}
+		}
+		if !mount.ReadOnly {
+			if err := os.Chmod(mount.Host, 0777); err != nil {
 				return Result{SandboxError: true, Err: errors.New("prepare sandbox mount failed")}
 			}
 		}
-		mode := "rw"
+		mode := ":rw"
 		if mount.ReadOnly {
-			mode = "ro"
+			mode = ""
 		}
-		args = append(args, "--dir="+mount.Host+"="+mount.Container+":"+mode)
+		args = append(args, "--dir="+mounts[i].Container+"="+mount.Host+mode)
 	}
 	if workspace != "" {
-		args = append(args, "--dir="+workspace+"=/oj:rw")
+		args = append(args, "--dir=/oj="+workspace+":rw")
 	}
 	args = append(args, "--chdir=/oj")
-	if c.HasCPU {
-		args = append(args, "--cg-cpus="+strconv.Itoa(c.CPU))
-	}
-	program, args2, err := isolateProgram(c, workspace)
+	program, args2, err := isolateProgram(c, mounts, workspace)
 	if err != nil {
 		return Result{SandboxError: true, Err: err}
 	}
-	metaFile, metaErr := os.CreateTemp("", "oj-isolate-meta-*.xml")
+	metaFile, metaErr := os.CreateTemp("", "oj-isolate-meta-*.meta")
 	if metaErr != nil {
 		return Result{SandboxError: true, Err: metaErr}
 	}
@@ -550,8 +572,14 @@ func (r *IsolateRunner) Run(ctx context.Context, c Command) Result {
 	args = append(args, "--meta="+meta)
 	args = append(args, "--run", "--", program)
 	args = append(args, args2...)
+	hostProgram := r.Binary
+	hostArgs := args
+	if c.HasCPU && r.Taskset != "" {
+		hostProgram = r.Taskset
+		hostArgs = append([]string{"-c", strconv.Itoa(c.CPU), r.Binary}, args...)
+	}
 	hostCommand := Command{
-		Program: r.Binary, Args: args, Env: r.Environment,
+		Program: hostProgram, Args: hostArgs, Env: r.Environment,
 		Stdin: c.Stdin, StdinPath: c.StdinPath, StdoutPath: c.StdoutPath, StderrPath: c.StderrPath,
 		StdinFile: c.StdinFile, StdoutFile: c.StdoutFile,
 		Limits: Limits{Wall: c.Limits.Wall + 2*time.Second, OutputBytes: c.Limits.OutputBytes},
@@ -584,6 +612,12 @@ func (r *IsolateRunner) cleanupBox(ctx context.Context, box int) error {
 	return cmd.Run()
 }
 
+func (r *IsolateRunner) initBox(ctx context.Context, box int) error {
+	cmd := exec.CommandContext(ctx, r.Binary, "--cg", "--box-id="+strconv.Itoa(box), "--init")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd.Run()
+}
+
 func runHost(ctx context.Context, c Command) Result {
 	// The isolate binary itself is trusted; its output is collected in memory
 	// rather than inheriting any parent descriptors.
@@ -592,7 +626,7 @@ func runHost(ctx context.Context, c Command) Result {
 	return result
 }
 
-func isolateProgram(c Command, workspace string) (string, []string, error) {
+func isolateProgram(c Command, mounts []Mount, workspace string) (string, []string, error) {
 	program := c.Program
 	if workspace != "" && strings.HasPrefix(program, workspace+string(os.PathSeparator)) {
 		program = "/oj/" + strings.TrimPrefix(program, workspace+string(os.PathSeparator))
@@ -602,8 +636,11 @@ func isolateProgram(c Command, workspace string) (string, []string, error) {
 			return "", nil, fmt.Errorf("program %q is not available", program)
 		}
 		program = absolute
-	} else if !isSystemProgram(program) && !pathInMount(program, c.Mounts) {
+	} else if !isSystemProgram(program) && !pathInMount(program, mounts) {
 		return "", nil, errors.New("program path must be inside workspace or a system executable")
+	}
+	if mapped, ok := mapMountPath(program, mounts); ok {
+		program = mapped
 	}
 	if workspace == "" {
 		return "", nil, errors.New("workspace is required")
@@ -613,7 +650,7 @@ func isolateProgram(c Command, workspace string) (string, []string, error) {
 		if workspace != "" && strings.HasPrefix(arg, workspace+string(os.PathSeparator)) {
 			arg = "/oj/" + strings.TrimPrefix(arg, workspace+string(os.PathSeparator))
 		}
-		if mapped, ok := mapMountPath(arg, c.Mounts); ok {
+		if mapped, ok := mapMountPath(arg, mounts); ok {
 			arg = mapped
 		}
 		args = append(args, arg)
@@ -647,39 +684,47 @@ func seconds(duration time.Duration) string {
 	return strconv.FormatFloat(duration.Seconds(), 'f', 3, 64)
 }
 
+// applyIsolateMeta reads the isolate meta file. Isolate emits "key:value"
+// lines (e.g. "time-wall:1.101", "status:TO"); the sandboxed child's fate is
+// authoritative there because the host-side exit code cannot distinguish a
+// killed child from a failing one.
 func applyIsolateMeta(result *Result, path string) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
-	text := string(data)
-	if value, ok := xmlFirstNumber(text, "time-wall"); ok {
+	fields := metaFields(string(data))
+	if value, ok := metaFieldNumber(fields, "time-wall"); ok {
 		result.Elapsed = time.Duration(value * float64(time.Second))
 	}
-	if value, ok := xmlFirstNumber(text, "time"); ok {
+	if value, ok := metaFieldNumber(fields, "time"); ok {
 		result.CPUTime = time.Duration(value * float64(time.Second))
 	}
-	if value, ok := xmlFirstNumber(text, "max-rss"); ok {
+	if value, ok := metaFieldNumber(fields, "max-rss"); ok {
 		result.MaxMemoryKB = int64(value)
 	}
-	if strings.Contains(text, "CG-MEM") || strings.Contains(text, "memory limit") {
+	if fields["status"] == "TO" {
+		result.TimedOut = true
+	}
+	if value, ok := metaFieldNumber(fields, "cg-oom-killed"); ok && value > 0 {
 		result.MemoryLimit = true
 	}
 }
 
-func xmlFirstNumber(document, tag string) (float64, bool) {
-	open := "<" + tag + ">"
-	close := "</" + tag + ">"
-	start := strings.Index(document, open)
-	if start < 0 {
-		return 0, false
+func metaFields(text string) map[string]string {
+	fields := make(map[string]string)
+	for _, line := range strings.Split(text, "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		fields[strings.TrimSpace(key)] = strings.TrimSpace(value)
 	}
-	start += len(open)
-	end := strings.Index(document[start:], close)
-	if end < 0 {
-		return 0, false
-	}
-	value, err := strconv.ParseFloat(strings.TrimSpace(document[start:start+end]), 64)
+	return fields
+}
+
+func metaFieldNumber(fields map[string]string, key string) (float64, bool) {
+	value, err := strconv.ParseFloat(fields[key], 64)
 	return value, err == nil
 }
 
@@ -697,4 +742,15 @@ func memoryLimit(c Command) int64 {
 		return c.Limits.MemoryBytes
 	}
 	return 512 << 20
+}
+
+// addressSpaceLimit keeps RLIMIT_AS well above the cgroup memory cap so an
+// oversized allocation is killed by the cgroup OOM killer (reported as a
+// memory-limit verdict) instead of surfacing as a language-level exception.
+func addressSpaceLimit(c Command) int64 {
+	limit := memoryLimit(c) * 4
+	if limit < 1<<30 {
+		limit = 1 << 30
+	}
+	return limit
 }

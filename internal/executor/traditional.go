@@ -222,7 +222,7 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 			OutputBytes: job.Limits.Output(), Processes: job.Limits.ProcessCount(),
 		},
 		StdinPath: input, StdoutPath: actual, StderrPath: stderrPath, CPU: lease.CPU, HasCPU: true,
-		Mounts: []sandbox.Mount{{Host: filepath.Dir(program), Container: filepath.Dir(program), ReadOnly: true}},
+		Mounts: []sandbox.Mount{{Host: filepath.Join(caseDir, "program"), Container: filepath.Join(caseDir, "program"), ReadOnly: true}},
 	}
 	result := request.Runner.Run(ctx, command)
 	base.TimeMS = milliseconds(result.Elapsed)

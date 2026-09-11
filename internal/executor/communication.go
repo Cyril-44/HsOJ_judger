@@ -229,7 +229,7 @@ func runCommunicationCase(ctx context.Context, request Request, cfg judge.Commun
 		}
 		var mounts []sandbox.Mount
 		mounts = append(mounts, sandbox.Mount{
-			Host: filepath.Dir(program), Container: filepath.Dir(program), ReadOnly: true,
+			Host: dir, Container: dir, ReadOnly: true,
 		})
 		if transport == "socket" {
 			mounts = append(mounts, sandbox.Mount{

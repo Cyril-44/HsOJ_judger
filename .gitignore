@@ -1,3 +1,2 @@
-/judge-worker
-.judge-work/
-.judge-work-*/
+/bin
+judge-worker.log
