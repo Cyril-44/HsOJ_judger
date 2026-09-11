@@ -1,45 +1,223 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "HS OJ judge job",
+  "$id": "https://hs-oj.example/schemas/judge-protocol-v2.json",
+  "title": "HS OJ judge protocol v2",
   "type": "object",
-  "required": ["id", "problem_id", "language", "source", "tests"],
+  "additionalProperties": false,
+  "required": ["schema_version", "message_type", "payload"],
   "properties": {
-    "id": {"type": "string", "minLength": 1},
-    "problem_id": {"type": "string", "minLength": 1},
-    "problem_type": {"type": "string", "enum": ["standard", "special_judge", "output_only", "interactive"]},
-    "language": {"type": "string", "minLength": 1},
-    "source": {"type": "string"},
-    "entrypoint": {"type": "string"},
-    "tests": {"type": "array", "items": {"$ref": "#/$defs/test"}},
-    "limits": {"$ref": "#/$defs/limits"},
-    "checker": {"$ref": "#/$defs/checker"},
-    "metadata": {"type": "object"}
+    "schema_version": {"const": 2},
+    "message_type": {"enum": ["judge.job", "judge.job_result"]},
+    "payload": true
   },
+  "allOf": [
+    {
+      "if": {"properties": {"message_type": {"const": "judge.job"}}},
+      "then": {"properties": {"payload": {"$ref": "#/$defs/job"}}}
+    },
+    {
+      "if": {"properties": {"message_type": {"const": "judge.job_result"}}},
+      "then": {"properties": {"payload": {"$ref": "#/$defs/job-result"}}}
+    }
+  ],
   "$defs": {
-    "test": {
+    "safe-id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "relative-path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "not": {"anyOf": [{"pattern": "^/"}, {"pattern": "\\\\"}, {"pattern": "//"}, {"pattern": "(^|/)\\.\\.?(/|$)"}]}
+    },
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "object-ref": {
       "type": "object",
-      "required": ["id", "input"],
+      "additionalProperties": false,
+      "required": ["transfer_kind", "path", "sha256", "size_bytes"],
       "properties": {
-        "id": {"type": "string"},
-        "input": {"type": "string"},
-        "expected_output": {"type": "string"}
+        "transfer_kind": {"enum": ["temp_file", "http_object", "remote_object"]},
+        "path": {"$ref": "#/$defs/relative-path"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "size_bytes": {"type": "integer", "minimum": 0, "maximum": 536870912}
       }
+    },
+    "transfer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["temp_directory", "http_download", "remote_adapter"]},
+        "root_path": {"type": "string", "pattern": "^/tmp/problem/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[0-9]+/?$"},
+        "base_url": {"type": "string", "pattern": "^https://"}
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "temp_directory"}}}, "then": {"required": ["root_path"]}},
+        {"if": {"properties": {"kind": {"const": "http_download"}}}, "then": {"required": ["base_url"]}}
+      ]
     },
     "limits": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
-        "cpu_ms": {"type": "integer", "minimum": 1},
-        "memory_bytes": {"type": "integer", "minimum": 0},
-        "output_bytes": {"type": "integer", "minimum": 0},
-        "processes": {"type": "integer", "minimum": 1},
-        "wall_ms": {"type": "integer", "minimum": 1}
+        "cpu_ms": {"type": "integer", "minimum": 1, "maximum": 300000},
+        "wall_ms": {"type": "integer", "minimum": 1, "maximum": 600000},
+        "memory_bytes": {"type": "integer", "minimum": 1, "maximum": 17179869184},
+        "output_bytes": {"type": "integer", "minimum": 1, "maximum": 536870912},
+        "processes": {"type": "integer", "minimum": 1, "maximum": 256}
       }
     },
-    "checker": {
+    "test-case": {
       "type": "object",
+      "additionalProperties": false,
+      "required": ["case_id"],
       "properties": {
-        "kind": {"type": "string"},
-        "command": {"type": "string"}
+        "case_id": {"$ref": "#/$defs/safe-id"},
+        "group": {"$ref": "#/$defs/safe-id"},
+        "depends_on": {"type": "array", "items": {"$ref": "#/$defs/safe-id"}, "uniqueItems": true, "maxItems": 64},
+        "weight": {"type": "number", "minimum": 0, "maximum": 1000000},
+        "input": {"$ref": "#/$defs/object-ref"},
+        "expected_output": {"$ref": "#/$defs/object-ref"},
+        "checker": true
+      }
+    },
+    "job": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "job_id", "submission_id", "revision_no", "run_id", "attempt", "problem_id",
+        "problem_type", "source", "tests", "transfer"
+      ],
+      "properties": {
+        "job_id": {"$ref": "#/$defs/safe-id"},
+        "submission_id": {"$ref": "#/$defs/safe-id"},
+        "revision_no": {"type": "integer", "minimum": 0},
+        "run_id": {"$ref": "#/$defs/safe-id"},
+        "attempt": {"type": "integer", "minimum": 1},
+        "problem_id": {"$ref": "#/$defs/safe-id"},
+        "problem_type": {"$ref": "#/$defs/safe-id"},
+        "language": {"type": "string", "minLength": 1, "maxLength": 64},
+        "source": {"$ref": "#/$defs/object-ref"},
+        "entrypoint": {"$ref": "#/$defs/relative-path"},
+        "tests": {"type": "array", "minItems": 1, "maxItems": 10000, "items": {"$ref": "#/$defs/test-case"}},
+        "limits": {"$ref": "#/$defs/limits"},
+        "transfer": {"$ref": "#/$defs/transfer"},
+        "checker": true,
+        "executor_config": true,
+        "created_at": {"type": "string", "format": "date-time"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"problem_type": {"const": "traditional"}}},
+          "then": {
+            "required": ["language"],
+            "properties": {"tests": {"items": {"required": ["input", "expected_output"]}}}
+          }
+        },
+        {
+          "if": {"properties": {"problem_type": {"const": "output_only"}}},
+          "then": {"properties": {"tests": {"items": {"required": ["expected_output"], "properties": {"input": {"enum": [null]}}}}}}
+        },
+        {
+          "if": {"properties": {"problem_type": {"const": "interactive"}}},
+          "then": {
+            "required": ["language", "executor_config"],
+            "properties": {"executor_config": {"$ref": "#/$defs/interactive-config"}}
+          }
+        },
+        {
+          "if": {"properties": {"problem_type": {"const": "communication"}}},
+          "then": {
+            "required": ["executor_config"],
+            "properties": {"executor_config": {"$ref": "#/$defs/communication-config"}}
+          }
+        }
+      ]
+    },
+    "interactive-config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["interactor", "language", "handshake_timeout_ms", "protocol", "input_to"],
+      "properties": {
+        "interactor": {"$ref": "#/$defs/object-ref"},
+        "language": {"type": "string", "minLength": 1, "maxLength": 64},
+        "handshake_timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600000},
+        "protocol": {"const": "stdio"},
+        "input_to": {"enum": ["user", "interactor", "none"]},
+        "user_args": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 4096}},
+        "interactor_args": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 4096}}
+      }
+    },
+    "participant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "language", "source"],
+      "properties": {
+        "role": {"$ref": "#/$defs/safe-id"},
+        "language": {"type": "string", "minLength": 1, "maxLength": 64},
+        "source": {"$ref": "#/$defs/object-ref"},
+        "args": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 4096}}
+      }
+    },
+    "communication-config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["participants", "roles", "turns", "transport", "handshake", "handshake_timeout_ms"],
+      "properties": {
+        "participants": {"type": "integer", "minimum": 2, "maximum": 64},
+        "roles": {"type": "array", "minItems": 2, "maxItems": 64, "uniqueItems": true, "items": {"$ref": "#/$defs/participant"}},
+        "turns": {"type": "integer", "minimum": 1},
+        "transport": {"enum": ["pipes", "socket"]},
+        "handshake": {"enum": ["none", "hello"]},
+        "handshake_timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600000},
+        "server_role": {"$ref": "#/$defs/safe-id"}
+      }
+    },
+    "case-result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id", "run_id", "case_id", "case_no", "verdict", "score"],
+      "properties": {
+        "job_id": {"$ref": "#/$defs/safe-id"},
+        "run_id": {"$ref": "#/$defs/safe-id"},
+        "case_id": {"$ref": "#/$defs/safe-id"},
+        "case_no": {"type": "integer", "minimum": 1},
+        "group": {"$ref": "#/$defs/safe-id"},
+        "verdict": {
+          "enum": [
+            "accepted", "wrong_answer", "time_limit", "memory_limit",
+            "output_limit_exceeded", "runtime_error", "compile_error", "system_error"
+          ]
+        },
+        "score": {"type": "integer", "minimum": 0, "maximum": 100},
+        "time_ms": {"type": "integer", "minimum": 0},
+        "peak_memory_kb": {"type": "integer", "minimum": 0},
+        "output_bytes": {"type": "integer", "minimum": 0},
+        "exit_code": {"type": "integer", "minimum": -128, "maximum": 255},
+        "stderr": {"type": "string", "maxLength": 4096},
+        "checker_message": {"type": "string", "maxLength": 4096},
+        "message": {"type": "string", "maxLength": 4096}
+      }
+    },
+    "job-result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id", "run_id", "attempt", "verdict", "score", "case_count", "case_results", "total_time_ms", "peak_memory_kb", "started_at", "finished_at"],
+      "properties": {
+        "job_id": {"$ref": "#/$defs/safe-id"},
+        "run_id": {"$ref": "#/$defs/safe-id"},
+        "attempt": {"type": "integer", "minimum": 1},
+        "submission_id": {"$ref": "#/$defs/safe-id"},
+        "problem_id": {"$ref": "#/$defs/safe-id"},
+        "verdict": {"$ref": "#/$defs/case-result/properties/verdict"},
+        "score": {"type": "integer", "minimum": 0, "maximum": 100},
+        "case_count": {"type": "integer", "minimum": 0},
+        "case_results": {"type": "array", "items": {"$ref": "#/$defs/case-result"}},
+        "total_time_ms": {"type": "integer", "minimum": 0},
+        "peak_memory_kb": {"type": "integer", "minimum": 0},
+        "compile_error": {"type": "string", "maxLength": 16384},
+        "message": {"type": "string", "maxLength": 4096},
+        "started_at": {"type": "string", "format": "date-time"},
+        "finished_at": {"type": "string", "format": "date-time"},
+        "sandbox": {"type": "string", "maxLength": 64}
       }
     }
   }

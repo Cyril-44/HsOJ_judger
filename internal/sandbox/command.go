@@ -1,24 +1,7 @@
 package sandbox
 
-import "strings"
-
-// CommandBuilder converts an executable and arguments into a backend-neutral command.
-type CommandBuilder struct {
-	Program string
-	Args    []string
-	Dir     string
-	Env     []string
-	Limits  Limits
-}
-
-func (b CommandBuilder) Build() Command {
-	return Command{Program: b.Program, Args: append([]string(nil), b.Args...), Dir: b.Dir, Env: append([]string(nil), b.Env...), Limits: b.Limits}
-}
-
-func ShellCommand(command, dir string, limits Limits) Command {
-	parts := strings.Fields(command)
-	if len(parts) == 0 {
-		return Command{Dir: dir, Limits: limits}
-	}
-	return Command{Program: parts[0], Args: parts[1:], Dir: dir, Limits: limits}
+// ArgumentCommand constructs a command from a fixed executable and argument
+// array. It deliberately does not accept a shell command string.
+func ArgumentCommand(program string, args []string, dir string, limits Limits) Command {
+	return Command{Program: program, Args: append([]string(nil), args...), Dir: dir, Limits: limits}
 }

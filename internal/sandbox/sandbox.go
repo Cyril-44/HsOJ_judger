@@ -4,88 +4,423 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
 type Limits struct {
 	Wall        time.Duration
-	MemoryBytes int64 // Enforced by a production isolate backend; advisory locally.
+	CPU         time.Duration
+	MemoryBytes int64
 	OutputBytes int64
 	Processes   int
 }
 
+type Mount struct {
+	Host      string
+	Container string
+	ReadOnly  bool
+}
+
+// Command is intentionally argument-array based. Job/object contents and paths
+// supplied by users are never interpolated into a shell.
 type Command struct {
-	Program string
-	Args    []string
-	Dir     string
-	Env     []string
-	Stdin   []byte
-	Limits  Limits
-	CPU     int
+	Program    string
+	Args       []string
+	Dir        string
+	Env        []string
+	Stdin      []byte
+	StdinPath  string
+	StdinFile  *os.File
+	StdoutPath string
+	StdoutFile *os.File
+	StderrPath string
+	Limits     Limits
+	CPU        int
+	HasCPU     bool
+	Mounts     []Mount
 }
 
 type Result struct {
-	Stdout      []byte
-	Stderr      []byte
-	ExitCode    int
-	Elapsed     time.Duration
-	TimedOut    bool
-	OutputLimit bool
-	Err         error
+	Stdout       []byte
+	Stderr       []byte
+	ExitCode     int
+	Elapsed      time.Duration
+	CPUTime      time.Duration
+	MaxMemoryKB  int64
+	TimedOut     bool
+	MemoryLimit  bool
+	OutputLimit  bool
+	SandboxError bool
+	Err          error
 }
 
 type Runner interface {
+	Name() string
 	Run(ctx context.Context, command Command) Result
 }
 
-// Isolator is the seam for nsjail, isolate, or a container backend.
-type Isolator interface {
-	Run(ctx context.Context, command Command) Result
+// ProcessSpec is used by interactive and communication executors. Each process
+// is launched independently, allowing every participant to have its own sandbox.
+type ProcessSpec struct {
+	Name    string
+	Command Command
+	Stdin   io.Reader
+	Stdout  io.Writer
+	Stderr  io.Writer
 }
 
-type LocalRunner struct{}
+type ProcessResult struct {
+	Name    string
+	Result  Result
+	WaitErr error
+}
 
-func (LocalRunner) Run(parent context.Context, c Command) Result {
-	start := time.Now()
-	if c.Program == "" {
-		return Result{Err: errors.New("program is required")}
+type GroupRunner interface {
+	Runner
+	RunGroup(ctx context.Context, processes []ProcessSpec) []ProcessResult
+}
+
+// LocalRunner exists for integration tests and explicitly opted-in development
+// deployments. It never inherits the parent environment, but it does not provide
+// the production namespace/cgroup/seccomp boundary.
+type LocalRunner struct {
+	AllowInsecure bool
+}
+
+func (LocalRunner) Name() string { return "local-insecure" }
+
+func (r LocalRunner) Run(ctx context.Context, c Command) Result {
+	if !r.AllowInsecure {
+		return Result{SandboxError: true, Err: errors.New("local runner requires explicit insecure opt-in")}
 	}
-	ctx := parent
-	var cancel context.CancelFunc
+	return runLocal(ctx, c, nil, nil, nil)
+}
+
+func (r LocalRunner) RunGroup(ctx context.Context, processes []ProcessSpec) []ProcessResult {
+	if !r.AllowInsecure {
+		result := make([]ProcessResult, len(processes))
+		for i := range processes {
+			result[i] = ProcessResult{Name: processes[i].Name, Result: Result{SandboxError: true, Err: errors.New("local runner requires explicit insecure opt-in")}}
+		}
+		return result
+	}
+	return runLocalGroup(ctx, processes)
+}
+
+func runLocalGroup(ctx context.Context, processes []ProcessSpec) []ProcessResult {
+	results := make([]ProcessResult, len(processes))
+	if len(processes) == 0 {
+		return results
+	}
+	groupCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type state struct {
+		index       int
+		cmd         *exec.Cmd
+		cancel      context.CancelFunc
+		processCtx  context.Context
+		done        chan struct{}
+		started     bool
+		stdoutLimit *limitedGroupWriter
+	}
+	states := make([]state, len(processes))
+	failedStart := false
+	for i, spec := range processes {
+		i, spec := i, spec
+		processCtx, processCancel := context.WithTimeout(groupCtx, groupWallLimit(spec.Command.Limits))
+		cmd := exec.CommandContext(processCtx, spec.Command.Program, spec.Command.Args...)
+		cmd.Dir = spec.Command.Dir
+		cmd.Env = sanitizedEnvironment(spec.Command.Env)
+		cmd.Stdin = spec.Stdin
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		limit := outputLimit(spec.Command)
+		stdout := io.Writer(io.Discard)
+		if spec.Stdout != nil {
+			stdout = spec.Stdout
+		}
+		writer := &limitedGroupWriter{writer: stdout, limit: limit}
+		cmd.Stdout = writer
+		if spec.Command.StderrPath != "" {
+			f, err := os.OpenFile(spec.Command.StderrPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+			if err == nil {
+				defer f.Close()
+				cmd.Stderr = &limitedGroupWriter{writer: f, limit: limit}
+			} else {
+				cmd.Stderr = io.Discard
+			}
+		} else if spec.Stderr != nil {
+			cmd.Stderr = spec.Stderr
+		} else {
+			cmd.Stderr = io.Discard
+		}
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		states[i] = state{index: i, cmd: cmd, cancel: processCancel, processCtx: processCtx, done: make(chan struct{}), stdoutLimit: writer}
+		if err := cmd.Start(); err != nil {
+			results[i] = ProcessResult{Name: spec.Name, Result: Result{SandboxError: true, Err: err}}
+			failedStart = true
+			cancel()
+			break
+		}
+		states[i].started = true
+	}
+	var wg sync.WaitGroup
+	start := time.Now()
+	for i := range states {
+		i := i
+		if states[i].started {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				err := states[i].cmd.Wait()
+				timedOut := states[i].processCtx.Err() != nil
+				states[i].cancel()
+				result := resultFromProcess(states[i].cmd, start, err)
+				if states[i].stdoutLimit.exceeded {
+					result.OutputLimit = true
+				}
+				if timedOut && result.ExitCode != 0 {
+					result.TimedOut = true
+				}
+				results[i] = ProcessResult{Name: processes[i].Name, Result: result, WaitErr: err}
+				close(states[i].done)
+			}()
+		}
+	}
+	wg.Wait()
+	if failedStart {
+		for i := range states {
+			if !states[i].started && results[i].Name == "" {
+				results[i] = ProcessResult{Name: processes[i].Name, Result: Result{SandboxError: true, Err: errors.New("process start cancelled")}}
+			}
+		}
+	}
+	return results
+}
+
+func groupWallLimit(l Limits) time.Duration {
+	if l.Wall > 0 {
+		return l.Wall
+	}
+	return 20 * time.Second
+}
+
+func runLocal(ctx context.Context, c Command, stdin io.Reader, stdout, stderr io.Writer) Result {
+	start := time.Now()
+	if strings.TrimSpace(c.Program) == "" {
+		return Result{SandboxError: true, Err: errors.New("program is required")}
+	}
 	if c.Limits.Wall > 0 {
-		ctx, cancel = context.WithTimeout(parent, c.Limits.Wall)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.Limits.Wall)
 		defer cancel()
 	}
-	program, args := c.Program, c.Args
-	if c.CPU >= 0 {
-		args = append([]string{"-c", strconv.Itoa(c.CPU), program}, args...)
-		program = "taskset"
-	}
-	cmd := exec.CommandContext(ctx, program, args...)
+	cmd := exec.CommandContext(ctx, c.Program, c.Args...)
 	cmd.Dir = c.Dir
-	if len(c.Env) > 0 {
-		cmd.Env = append(os.Environ(), c.Env...)
+	cmd.Env = sanitizedEnvironment(c.Env)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if stdin != nil {
+		cmd.Stdin = stdin
+	} else if c.StdinFile != nil {
+		cmd.Stdin = c.StdinFile
+	} else if c.StdinPath != "" {
+		f, err := os.Open(c.StdinPath)
+		if err != nil {
+			return Result{SandboxError: true, Err: err}
+		}
+		defer f.Close()
+		cmd.Stdin = f
+	} else {
+		cmd.Stdin = bytes.NewReader(c.Stdin)
 	}
-	cmd.Stdin = bytes.NewReader(c.Stdin)
-	var out, errOut boundedBuffer
-	if c.Limits.OutputBytes > 0 {
-		out.limit = c.Limits.OutputBytes
-		errOut.limit = c.Limits.OutputBytes
+
+	if stdout != nil {
+		cmd.Stdout = stdout
+	} else if c.StdoutFile != nil {
+		cmd.Stdout = &limitWriter{w: c.StdoutFile, limit: outputLimit(c)}
+	} else if c.StdoutPath != "" {
+		f, err := os.OpenFile(c.StdoutPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+		if err != nil {
+			return Result{SandboxError: true, Err: err}
+		}
+		defer f.Close()
+		cmd.Stdout = &limitWriter{w: f, limit: outputLimit(c)}
+	} else {
+		var out boundedBuffer
+		out.limit = captureLimit(c)
+		cmd.Stdout = &out
+		defer func() { _ = out.Sync() }()
 	}
-	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if stderr != nil {
+		cmd.Stderr = stderr
+	} else if c.StderrPath != "" {
+		f, err := os.OpenFile(c.StderrPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+		if err != nil {
+			return Result{SandboxError: true, Err: err}
+		}
+		defer f.Close()
+		cmd.Stderr = &limitWriter{w: f, limit: outputLimit(c)}
+	} else {
+		var errOut boundedBuffer
+		errOut.limit = captureLimit(c)
+		cmd.Stderr = &errOut
+		defer func() { _ = errOut.Sync() }()
+	}
+
 	err := cmd.Run()
-	r := Result{Stdout: out.Bytes(), Stderr: errOut.Bytes(), Elapsed: time.Since(start), Err: err}
-	r.OutputLimit = out.err != nil || errOut.err != nil
-	if ctx.Err() == context.DeadlineExceeded {
-		r.TimedOut = true
-	}
+	result := Result{Err: err, Elapsed: time.Since(start)}
 	if cmd.ProcessState != nil {
-		r.ExitCode = cmd.ProcessState.ExitCode()
+		result.ExitCode = cmd.ProcessState.ExitCode()
+		if usage, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok {
+			result.CPUTime = time.Duration(usage.Utime.Sec+usage.Stime.Sec)*time.Second + time.Duration(usage.Utime.Usec+usage.Stime.Usec)*time.Microsecond
+			result.MaxMemoryKB = usage.Maxrss
+		}
 	}
-	return r
+	result.TimedOut = ctx.Err() != nil && cmd.ProcessState != nil
+	if stdout == nil && c.StdoutPath == "" {
+		if out, ok := cmd.Stdout.(*boundedBuffer); ok {
+			result.Stdout = out.Bytes()
+			result.OutputLimit = out.Err() != nil
+		}
+	}
+	if stderr == nil && c.StderrPath == "" {
+		if errOut, ok := cmd.Stderr.(*boundedBuffer); ok {
+			result.Stderr = errOut.Bytes()
+			if errOut.Err() != nil {
+				result.OutputLimit = true
+			}
+		}
+	}
+	if c.StdoutPath != "" || c.StderrPath != "" {
+		// A one-byte over-read makes the limit deterministic without allowing an
+		// unbounded file to be produced by the child.
+		if c.StdoutPath != "" && fileSizeExceeds(c.StdoutPath, outputLimit(c)) {
+			result.OutputLimit = true
+		}
+		if c.StderrPath != "" && fileSizeExceeds(c.StderrPath, outputLimit(c)) {
+			result.OutputLimit = true
+		}
+	}
+	return result
+}
+
+func resultFromProcess(cmd *exec.Cmd, start time.Time, err error) Result {
+	result := Result{Err: err}
+	if start.IsZero() {
+		result.Elapsed = 0
+	} else {
+		result.Elapsed = time.Since(start)
+	}
+	if cmd != nil && cmd.ProcessState != nil {
+		result.ExitCode = cmd.ProcessState.ExitCode()
+		if usage, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok {
+			result.CPUTime = time.Duration(usage.Utime.Sec+usage.Stime.Sec)*time.Second + time.Duration(usage.Utime.Usec+usage.Stime.Usec)*time.Microsecond
+			result.MaxMemoryKB = usage.Maxrss
+		}
+	}
+	return result
+}
+
+func sanitizedEnvironment(values []string) []string {
+	allowed := []string{"LANG=C.UTF-8", "LC_ALL=C.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "TMPDIR=/tmp"}
+	for _, item := range values {
+		key, value, ok := strings.Cut(item, "=")
+		if !ok || key == "" || strings.ContainsAny(key, "\x00") || strings.Contains(value, "\x00") {
+			continue
+		}
+		switch key {
+		case "PATH", "LANG", "LC_ALL", "TMPDIR":
+			continue
+		}
+		allowed = append(allowed, item)
+	}
+	return allowed
+}
+
+func outputLimit(c Command) int64 {
+	if c.Limits.OutputBytes > 0 {
+		return c.Limits.OutputBytes
+	}
+	return 64 << 20
+}
+
+func captureLimit(c Command) int64 {
+	if c.Limits.OutputBytes > 0 && c.Limits.OutputBytes < 64<<10 {
+		return c.Limits.OutputBytes + 1
+	}
+	return 64<<10 + 1
+}
+
+func fileSizeExceeds(path string, limit int64) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Size() > limit
+}
+
+type limitWriter struct {
+	w         io.Writer
+	limit     int64
+	written   int64
+	exceeded  bool
+	markerSet bool
+}
+
+type limitedGroupWriter struct {
+	writer   io.Writer
+	limit    int64
+	written  int64
+	exceeded bool
+}
+
+func (w *limitedGroupWriter) Write(p []byte) (int, error) {
+	if w.limit > 0 && w.written+int64(len(p)) > w.limit {
+		w.exceeded = true
+		allowed := int(w.limit - w.written)
+		if allowed > 0 {
+			if _, err := w.writer.Write(p[:allowed]); err != nil {
+				return len(p), err
+			}
+			w.written += int64(allowed)
+		}
+		return len(p), nil
+	}
+	n, err := w.writer.Write(p)
+	w.written += int64(n)
+	return n, err
+}
+
+func (w *limitWriter) Write(p []byte) (int, error) {
+	if w.written+int64(len(p)) > w.limit {
+		w.exceeded = true
+		// Do not signal the child in the middle of a write; discard the excess
+		// and let the wall/CPU limit terminate it if it does not finish.
+		allowed := int(w.limit - w.written)
+		if allowed > 0 {
+			if _, err := w.w.Write(p[:allowed]); err != nil {
+				return len(p), err
+			}
+			w.written += int64(allowed)
+		}
+		if !w.markerSet {
+			_, _ = w.w.Write([]byte{0})
+			w.markerSet = true
+		}
+		return len(p), nil
+	}
+	n, err := w.w.Write(p)
+	w.written += int64(n)
+	return n, err
 }
 
 type boundedBuffer struct {
@@ -96,13 +431,270 @@ type boundedBuffer struct {
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
 	if b.limit > 0 && int64(b.data.Len()+len(p)) > b.limit {
-		n := int(b.limit) - b.data.Len()
-		if n > 0 {
-			_, _ = b.data.Write(p[:n])
+		allowed := int(b.limit) - b.data.Len()
+		if allowed > 0 {
+			_, _ = b.data.Write(p[:allowed])
 		}
 		b.err = errors.New("output limit exceeded")
-		return len(p), b.err
+		return len(p), nil
 	}
 	return b.data.Write(p)
 }
 func (b *boundedBuffer) Bytes() []byte { return b.data.Bytes() }
+func (b *boundedBuffer) Err() error    { return b.err }
+func (b *boundedBuffer) Sync() error   { return nil }
+
+// IsolateRunner wraps the isolate(1) command with fixed flags. It is the
+// production runner; workspace paths are mounted read-only or on an explicitly
+// writable per-run directory.
+type IsolateRunner struct {
+	Binary      string
+	BoxIDBase   int
+	Environment []string
+	boxes       chan int
+}
+
+func NewIsolateRunner(binary string, boxBase int) *IsolateRunner {
+	if binary == "" {
+		binary = "/usr/bin/isolate"
+	}
+	boxes := make(chan int, 16)
+	for i := 0; i < 16; i++ {
+		boxes <- boxBase + i
+	}
+	return &IsolateRunner{Binary: binary, BoxIDBase: boxBase, boxes: boxes}
+}
+
+func (IsolateRunner) Name() string { return "isolate" }
+
+func (r *IsolateRunner) Run(ctx context.Context, c Command) Result {
+	if _, err := os.Stat(r.Binary); err != nil {
+		return Result{SandboxError: true, Err: fmt.Errorf("isolate unavailable")}
+	}
+	if c.Dir == "" {
+		return Result{SandboxError: true, Err: errors.New("sandbox workspace is required")}
+	}
+	// Isolate's child runs as an unprivileged identity that does not share the
+	// worker UID. Private ancestor directories therefore do not grant access;
+	// make the explicitly mounted workspace writable and read-only mounts traversable.
+	if err := os.Chmod(c.Dir, 0777); err != nil {
+		return Result{SandboxError: true, Err: errors.New("prepare sandbox workspace failed")}
+	}
+	box, err := r.acquireBox(ctx)
+	if err != nil {
+		return Result{SandboxError: true, Err: err}
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = r.cleanupBox(cleanupCtx, box)
+		cancel()
+		r.releaseBox(box)
+	}()
+	preCleanCtx, preCleanCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = r.cleanupBox(preCleanCtx, box)
+	preCleanCancel()
+	args := []string{
+		"--cg", "--box-id=" + strconv.Itoa(box), "--no-cg-timing", "--silent",
+		"--processes=" + strconv.Itoa(processLimit(c)), "--mem=" + strconv.FormatInt(memoryLimit(c)>>10, 10),
+	}
+	if c.Limits.Wall > 0 {
+		args = append(args, "--wall-time="+seconds(c.Limits.Wall))
+	}
+	if c.Limits.CPU > 0 {
+		args = append(args, "--time="+seconds(c.Limits.CPU))
+	}
+	if c.Limits.OutputBytes > 0 {
+		args = append(args, "--fsize="+strconv.FormatInt((c.Limits.OutputBytes+1023)/1024, 10))
+	}
+	for _, item := range c.Env {
+		if key, _, ok := strings.Cut(item, "="); ok && key != "" &&
+			!strings.ContainsAny(key, "\x00") && !strings.Contains(item, "\x00") {
+			args = append(args, "--env="+item)
+		}
+	}
+	workspace := c.Dir
+	for _, mount := range c.Mounts {
+		if mount.Host != "" {
+			mode := os.FileMode(0777)
+			if mount.ReadOnly {
+				mode = 0711
+			}
+			if err := os.Chmod(mount.Host, mode); err != nil {
+				return Result{SandboxError: true, Err: errors.New("prepare sandbox mount failed")}
+			}
+		}
+		mode := "rw"
+		if mount.ReadOnly {
+			mode = "ro"
+		}
+		args = append(args, "--dir="+mount.Host+"="+mount.Container+":"+mode)
+	}
+	if workspace != "" {
+		args = append(args, "--dir="+workspace+"=/oj:rw")
+	}
+	args = append(args, "--chdir=/oj")
+	if c.HasCPU {
+		args = append(args, "--cg-cpus="+strconv.Itoa(c.CPU))
+	}
+	program, args2, err := isolateProgram(c, workspace)
+	if err != nil {
+		return Result{SandboxError: true, Err: err}
+	}
+	metaFile, metaErr := os.CreateTemp("", "oj-isolate-meta-*.xml")
+	if metaErr != nil {
+		return Result{SandboxError: true, Err: metaErr}
+	}
+	meta := metaFile.Name()
+	_ = metaFile.Close()
+	defer os.Remove(meta)
+	args = append(args, "--meta="+meta)
+	args = append(args, "--run", "--", program)
+	args = append(args, args2...)
+	hostCommand := Command{
+		Program: r.Binary, Args: args, Env: r.Environment,
+		Stdin: c.Stdin, StdinPath: c.StdinPath, StdoutPath: c.StdoutPath, StderrPath: c.StderrPath,
+		StdinFile: c.StdinFile, StdoutFile: c.StdoutFile,
+		Limits: Limits{Wall: c.Limits.Wall + 2*time.Second, OutputBytes: c.Limits.OutputBytes},
+	}
+	result := runHost(ctx, hostCommand)
+	result.SandboxError = result.SandboxError || result.ExitCode < 0
+	applyIsolateMeta(&result, meta)
+	return result
+}
+
+func (r *IsolateRunner) acquireBox(ctx context.Context) (int, error) {
+	select {
+	case box := <-r.boxes:
+		return box, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+func (r *IsolateRunner) releaseBox(box int) {
+	select {
+	case r.boxes <- box:
+	default:
+	}
+}
+
+func (r *IsolateRunner) cleanupBox(ctx context.Context, box int) error {
+	cmd := exec.CommandContext(ctx, r.Binary, "--cg", "--box-id="+strconv.Itoa(box), "--cleanup")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd.Run()
+}
+
+func runHost(ctx context.Context, c Command) Result {
+	// The isolate binary itself is trusted; its output is collected in memory
+	// rather than inheriting any parent descriptors.
+	result := runLocal(ctx, c, nil, nil, nil)
+	result.SandboxError = result.SandboxError || result.ExitCode < 0
+	return result
+}
+
+func isolateProgram(c Command, workspace string) (string, []string, error) {
+	program := c.Program
+	if workspace != "" && strings.HasPrefix(program, workspace+string(os.PathSeparator)) {
+		program = "/oj/" + strings.TrimPrefix(program, workspace+string(os.PathSeparator))
+	} else if !filepathIsAbs(program) {
+		absolute, err := exec.LookPath(program)
+		if err != nil {
+			return "", nil, fmt.Errorf("program %q is not available", program)
+		}
+		program = absolute
+	} else if !isSystemProgram(program) && !pathInMount(program, c.Mounts) {
+		return "", nil, errors.New("program path must be inside workspace or a system executable")
+	}
+	if workspace == "" {
+		return "", nil, errors.New("workspace is required")
+	}
+	args := make([]string, 0, len(c.Args))
+	for _, arg := range c.Args {
+		if workspace != "" && strings.HasPrefix(arg, workspace+string(os.PathSeparator)) {
+			arg = "/oj/" + strings.TrimPrefix(arg, workspace+string(os.PathSeparator))
+		}
+		if mapped, ok := mapMountPath(arg, c.Mounts); ok {
+			arg = mapped
+		}
+		args = append(args, arg)
+	}
+	return program, args, nil
+}
+
+func pathInMount(path string, mounts []Mount) bool {
+	_, ok := mapMountPath(path, mounts)
+	return ok
+}
+
+func mapMountPath(path string, mounts []Mount) (string, bool) {
+	for _, mount := range mounts {
+		if mount.Host == "" || mount.Container == "" {
+			continue
+		}
+		if path == mount.Host || strings.HasPrefix(path, mount.Host+string(os.PathSeparator)) {
+			return strings.Replace(path, mount.Host, mount.Container, 1), true
+		}
+	}
+	return path, false
+}
+
+func isSystemProgram(path string) bool {
+	return strings.HasPrefix(path, "/usr/bin/") || strings.HasPrefix(path, "/usr/local/bin/") ||
+		strings.HasPrefix(path, "/bin/")
+}
+
+func seconds(duration time.Duration) string {
+	return strconv.FormatFloat(duration.Seconds(), 'f', 3, 64)
+}
+
+func applyIsolateMeta(result *Result, path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	text := string(data)
+	if value, ok := xmlFirstNumber(text, "time-wall"); ok {
+		result.Elapsed = time.Duration(value * float64(time.Second))
+	}
+	if value, ok := xmlFirstNumber(text, "time"); ok {
+		result.CPUTime = time.Duration(value * float64(time.Second))
+	}
+	if value, ok := xmlFirstNumber(text, "max-rss"); ok {
+		result.MaxMemoryKB = int64(value)
+	}
+	if strings.Contains(text, "CG-MEM") || strings.Contains(text, "memory limit") {
+		result.MemoryLimit = true
+	}
+}
+
+func xmlFirstNumber(document, tag string) (float64, bool) {
+	open := "<" + tag + ">"
+	close := "</" + tag + ">"
+	start := strings.Index(document, open)
+	if start < 0 {
+		return 0, false
+	}
+	start += len(open)
+	end := strings.Index(document[start:], close)
+	if end < 0 {
+		return 0, false
+	}
+	value, err := strconv.ParseFloat(strings.TrimSpace(document[start:start+end]), 64)
+	return value, err == nil
+}
+
+func filepathIsAbs(p string) bool { return len(p) > 0 && p[0] == '/' }
+
+func processLimit(c Command) int {
+	if c.Limits.Processes > 0 {
+		return c.Limits.Processes
+	}
+	return 1
+}
+
+func memoryLimit(c Command) int64 {
+	if c.Limits.MemoryBytes > 0 {
+		return c.Limits.MemoryBytes
+	}
+	return 512 << 20
+}
