@@ -230,16 +230,24 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	base.OutputBytes = fileSize(actual)
 	base.ExitCode = normalizeExitCode(result.ExitCode)
 	base.Stderr = boundedFileMessage(stderrPath, 4096)
+	var outputTruncated bool
+	base.Output, outputTruncated = artifactText(actual, judge.MaxArtifactBytes)
+	finish := func() judge.CaseResult {
+		if outputTruncated {
+			base.Message = noteArtifactTruncation(base.Message, "output")
+		}
+		return base
+	}
 	verdict, message := classifyExecution(result, stderrPath)
 	base.Verdict, base.Message = verdict, message
 	if verdict != judge.VerdictAccepted {
-		return base
+		return finish()
 	}
 
 	cfg, err := checkerConfig(job, test)
 	if err != nil {
 		base.Verdict, base.Message = judge.VerdictSystemError, "invalid checker configuration"
-		return base
+		return finish()
 	}
 	outcome := (checker.Evaluator{
 		Config: cfg, Runner: request.Runner, Loader: request.Loader, Transfer: job.Transfer,
@@ -250,21 +258,23 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	if outcome.Fatal {
 		base.Verdict, base.Message = judge.VerdictSystemError, outcome.Message
 		base.CheckerMessage = outcome.Message
-		return base
+		return finish()
 	}
 	if !outcome.Accepted {
 		base.Verdict, base.Message = judge.VerdictWrongAnswer, outcome.Message
 		base.CheckerMessage = outcome.Message
-		return base
+		return finish()
 	}
 	base.Score = clampScore(outcome.Score)
 	base.CheckerMessage = outcome.Message
-	return base
+	return finish()
 }
 
 func stageProgram(build *compiler.FileBuild, caseDir string) (string, []string, error) {
 	programDir := filepath.Join(caseDir, "program")
-	if err := os.MkdirAll(programDir, 0700); err != nil {
+	// The staged tree can sit inside a sandbox-mounted workspace, where every
+	// path component must stay traversable by the unprivileged sandbox uid.
+	if err := os.MkdirAll(programDir, 0755); err != nil {
 		return "", nil, err
 	}
 	if build.Executable != "" {

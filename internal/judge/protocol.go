@@ -76,6 +76,9 @@ const (
 	MaxProcesses    = 256
 	MaxConfigBytes  = 64 << 10
 	MaxCheckerBytes = 16 << 10
+	// MaxArtifactBytes is the soft cap for inline case artifacts (output/feed).
+	// Executors truncate before publishing; the API persists the full copy.
+	MaxArtifactBytes = 64 << 10
 )
 
 type TransferSpec struct {
@@ -208,6 +211,11 @@ type CaseResult struct {
 	Stderr         string  `json:"stderr,omitempty"`
 	CheckerMessage string  `json:"checker_message,omitempty"`
 	Message        string  `json:"message,omitempty"`
+	// Output carries the contestant program's raw stdout text; Feed carries
+	// what the interactor streamed to the contestant (interactive only). Both
+	// are truncated to MaxArtifactBytes by the executors before publishing.
+	Output string `json:"output,omitempty"`
+	Feed   string `json:"feed,omitempty"`
 }
 
 type JobResult struct {
@@ -760,6 +768,9 @@ func (r *JobResult) Validate() error {
 		}
 		if len(c.Stderr) > 4096 || len(c.CheckerMessage) > 4096 || len(c.Message) > 4096 {
 			return fmt.Errorf("case_results[%d] message exceeds the result limit", i)
+		}
+		if len(c.Output) > MaxArtifactBytes || len(c.Feed) > MaxArtifactBytes {
+			return fmt.Errorf("case_results[%d] artifact exceeds the result limit", i)
 		}
 		newTotal, overflow := addInt64(total, c.TimeMS)
 		if overflow {

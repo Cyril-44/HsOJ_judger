@@ -194,7 +194,9 @@
         "exit_code": {"type": "integer", "minimum": -128, "maximum": 255},
         "stderr": {"type": "string", "maxLength": 4096},
         "checker_message": {"type": "string", "maxLength": 4096},
-        "message": {"type": "string", "maxLength": 4096}
+        "message": {"type": "string", "maxLength": 4096},
+        "output": {"type": "string", "maxLength": 65536, "description": "Optional inline artifact: the contestant program's raw stdout text. Soft cap 64KiB; truncated by the worker with 'output truncated' noted in message."},
+        "feed": {"type": "string", "maxLength": 65536, "description": "Optional inline artifact (interactive only): the stream content the interactor wrote to the contestant. Soft cap 64KiB; truncated by the worker with 'feed truncated' noted in message."}
       }
     },
     "job-result": {

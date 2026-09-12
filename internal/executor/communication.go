@@ -319,6 +319,11 @@ func runCommunicationCase(ctx context.Context, request Request, cfg judge.Commun
 	if verdict == judge.VerdictAccepted {
 		base.Score = 100
 	}
+	outputText, outputTruncated := combinedArtifact(stdoutFiles)
+	base.Output = outputText
+	if outputTruncated {
+		base.Message = noteArtifactTruncation(base.Message, "output")
+	}
 	return base
 }
 

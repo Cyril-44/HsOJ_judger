@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cyril/HsOJ_judger/internal/compiler"
@@ -193,3 +194,30 @@ func mustJSON(t *testing.T, value any) json.RawMessage {
 }
 
 const zeroSHA = "0000000000000000000000000000000000000000000000000000000000000000"
+
+func TestTraditionalReportsOutputArtifact(t *testing.T) {
+	job := jobFixture("import sys\nsys.stdout.write(sys.stdin.read())", "ok\n", "ok\n")
+	got := runTraditional(t, job)
+	if got.Verdict != judge.VerdictAccepted {
+		t.Fatalf("result: %+v case=%+v", got, got.CaseResults[0])
+	}
+	if got.CaseResults[0].Output != "ok\n" {
+		t.Fatalf("output artifact: %q", got.CaseResults[0].Output)
+	}
+}
+
+func TestTraditionalTruncatesOutputArtifact(t *testing.T) {
+	payload := strings.Repeat("x", int(judge.MaxArtifactBytes)+4096) + "\n"
+	job := jobFixture("import sys\nsys.stdout.write(sys.stdin.read())", payload, payload)
+	got := runTraditional(t, job)
+	if got.Verdict != judge.VerdictAccepted {
+		t.Fatalf("result: %+v case=%+v", got, got.CaseResults[0])
+	}
+	caseResult := got.CaseResults[0]
+	if len(caseResult.Output) != int(judge.MaxArtifactBytes) {
+		t.Fatalf("output artifact length: %d", len(caseResult.Output))
+	}
+	if !strings.Contains(caseResult.Message, "output truncated") {
+		t.Fatalf("truncation note missing: %q", caseResult.Message)
+	}
+}

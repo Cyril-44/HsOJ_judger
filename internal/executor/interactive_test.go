@@ -99,3 +99,31 @@ func TestCommunicationPipeHandshakeFailure(t *testing.T) {
 		t.Fatalf("result=%+v case=%+v", got, got.CaseResults[0])
 	}
 }
+
+func TestInteractiveReportsOutputAndFeedArtifacts(t *testing.T) {
+	root := filepath.Join(os.TempDir(), "problem", "interactive-feed", "1")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(filepath.Join(os.TempDir(), "problem", "interactive-feed"))
+	user := writeObject(t, root, "user.py", []byte("import sys\nsys.stdin.readline()\nsys.stdout.write(sys.stdin.readline())\n"))
+	interactor := writeObject(t, root, "interactor.py", []byte("import sys\nsys.stdout.write('PING\\n')\nsys.stdout.flush()\nreply = sys.stdin.readline()\nsys.exit(42 if reply == 'PING\\n' else 1)\n"))
+	input := writeObject(t, root, "input.txt", []byte("GO\n"))
+	job := baseJob(judge.ProblemInteractive, user)
+	job.SubmissionID = "interactive-feed"
+	job.Transfer.RootPath = root
+	job.ExecutorConfig = mustJSON(t, judge.InteractiveConfig{
+		Interactor: interactor, Language: "python", Protocol: "stdio", InputTo: "user", HandshakeTimeoutMs: 2000,
+	})
+	job.Tests = []judge.TestCase{{CaseID: "case", Input: &input}}
+	got := run(t, job, judge.ProblemInteractive)
+	if got.Verdict != judge.VerdictAccepted {
+		t.Fatalf("result=%+v case=%+v", got, got.CaseResults[0])
+	}
+	if got.CaseResults[0].Output != "PING\n" {
+		t.Fatalf("output artifact: %q", got.CaseResults[0].Output)
+	}
+	if got.CaseResults[0].Feed != "PING\n" {
+		t.Fatalf("feed artifact: %q", got.CaseResults[0].Feed)
+	}
+}

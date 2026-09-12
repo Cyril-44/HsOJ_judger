@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
 	"github.com/cyril/HsOJ_judger/internal/object"
@@ -201,6 +202,83 @@ func boundedFileMessage(path string, limit int64) string {
 		n = int(limit)
 	}
 	return sanitizeMessage(string(data[:n]))
+}
+
+// artifactText reads up to limit bytes of raw text from path. Unlike
+// boundedFileMessage it never sanitizes: contestant output must reach the API
+// verbatim. It reports whether the source exceeded the limit.
+func artifactText(path string, limit int64) (string, bool) {
+	if limit <= 0 {
+		limit = judge.MaxArtifactBytes
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	data := make([]byte, limit+1)
+	n, _ := io.ReadFull(f, data)
+	if int64(n) > limit {
+		return trimPartialRune(string(data[:limit])), true
+	}
+	return string(data[:n]), false
+}
+
+func trimPartialRune(value string) string {
+	for i := 0; i < utf8.UTFMax-1 && len(value) > 0; i++ {
+		if utf8.ValidString(value) {
+			break
+		}
+		value = value[:len(value)-1]
+	}
+	return value
+}
+
+// combinedArtifact concatenates per-participant stdout captures in role order
+// into a single artifact within the shared budget.
+func combinedArtifact(paths []string) (string, bool) {
+	var builder strings.Builder
+	budget := int64(judge.MaxArtifactBytes)
+	truncated := false
+	for i, path := range paths {
+		if i > 0 && budget > 0 {
+			builder.WriteByte('\n')
+			budget--
+		}
+		if budget <= 0 {
+			truncated = true
+			break
+		}
+		text, fileTruncated := artifactText(path, budget)
+		builder.WriteString(text)
+		budget -= int64(len(text))
+		if fileTruncated {
+			truncated = true
+			break
+		}
+	}
+	return builder.String(), truncated
+}
+
+// noteArtifactTruncation flags a truncated artifact in the case message while
+// keeping the combined message within the 4096-byte protocol limit.
+func noteArtifactTruncation(message, artifact string) string {
+	note := artifact + " truncated"
+	if message == "" {
+		return note
+	}
+	if strings.Contains(message, note) {
+		return message
+	}
+	joined := message + "; " + note
+	if len(joined) > 4096 {
+		cut := 4096 - len("; "+note)
+		if cut < 0 || cut > len(message) {
+			return note
+		}
+		joined = message[:cut] + "; " + note
+	}
+	return joined
 }
 
 func sanitizeMessage(value string) string {

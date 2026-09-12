@@ -76,6 +76,16 @@ func (r FIFOGroupRunner) RunGroup(ctx context.Context, processes []ProcessSpec) 
 	}
 	groupCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	procCtxs := make([]context.Context, len(processes))
+	procCancels := make([]context.CancelFunc, len(processes))
+	for i := range processes {
+		procCtxs[i], procCancels[i] = context.WithTimeout(groupCtx, groupWallLimit(processes[i].Command.Limits))
+	}
+	defer func() {
+		for _, procCancel := range procCancels {
+			procCancel()
+		}
+	}()
 
 	for i, spec := range processes {
 		bridge := bridges[i]
@@ -109,7 +119,9 @@ func (r FIFOGroupRunner) RunGroup(ctx context.Context, processes []ProcessSpec) 
 			command.StdinFile = bridges[i].inputReader
 			command.StdoutFile = bridges[i].outputWriter
 			command.StdinPath, command.StdoutPath = "", ""
-			results[i] = ProcessResult{Name: spec.Name, Result: r.Runner.Run(groupCtx, command)}
+			// processCtx carries this participant's own wall deadline; the
+			// sandbox runner must honor it even when its internal IO stalls.
+			results[i] = ProcessResult{Name: spec.Name, Result: r.Runner.Run(procCtxs[i], command)}
 			_ = bridges[i].outputWriter.Close()
 			_ = bridges[i].inputReader.Close()
 		}()

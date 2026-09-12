@@ -129,6 +129,7 @@ func runLocalGroup(ctx context.Context, processes []ProcessSpec) []ProcessResult
 		processCtx  context.Context
 		done        chan struct{}
 		started     bool
+		stdinPipe   *os.File
 		stdoutLimit *limitedGroupWriter
 	}
 	states := make([]state, len(processes))
@@ -139,7 +140,25 @@ func runLocalGroup(ctx context.Context, processes []ProcessSpec) []ProcessResult
 		cmd := exec.CommandContext(processCtx, spec.Command.Program, spec.Command.Args...)
 		cmd.Dir = spec.Command.Dir
 		cmd.Env = sanitizedEnvironment(spec.Command.Env)
-		cmd.Stdin = spec.Stdin
+		cmd.WaitDelay = 5 * time.Second
+		if spec.Stdin != nil {
+			// A plain io.Reader would make Wait block on exec's copy goroutine
+			// for as long as the peer keeps the source open (a live
+			// interactor); bridge through an os.Pipe we control instead.
+			childStdin, bridge, pipeErr := os.Pipe()
+			if pipeErr != nil {
+				results[i] = ProcessResult{Name: spec.Name, Result: Result{SandboxError: true, Err: pipeErr}}
+				failedStart = true
+				cancel()
+				break
+			}
+			cmd.Stdin = childStdin
+			states[i].stdinPipe = childStdin
+			go func(reader io.Reader) {
+				_, _ = io.Copy(bridge, reader)
+				_ = bridge.Close()
+			}(spec.Stdin)
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		limit := outputLimit(spec.Command)
 		stdout := io.Writer(io.Discard)
@@ -185,8 +204,15 @@ func runLocalGroup(ctx context.Context, processes []ProcessSpec) []ProcessResult
 			go func() {
 				defer wg.Done()
 				err := states[i].cmd.Wait()
+				if errors.Is(err, exec.ErrWaitDelay) {
+					// The process exited; only its pipes were still draining.
+					err = nil
+				}
 				timedOut := states[i].processCtx.Err() != nil
 				states[i].cancel()
+				if states[i].stdinPipe != nil {
+					_ = states[i].stdinPipe.Close()
+				}
 				result := resultFromProcess(states[i].cmd, start, err)
 				if states[i].stdoutLimit.exceeded {
 					result.OutputLimit = true
@@ -231,6 +257,9 @@ func runLocal(ctx context.Context, c Command, stdin io.Reader, stdout, stderr io
 	cmd.Dir = c.Dir
 	cmd.Env = sanitizedEnvironment(c.Env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Sandbox descendants can outlive their host and hold the host's stdio
+	// pipes open; never let Cmd.Wait block forever on the copy goroutines.
+	cmd.WaitDelay = 5 * time.Second
 	if stdin != nil {
 		cmd.Stdin = stdin
 	} else if c.StdinFile != nil {
@@ -280,6 +309,10 @@ func runLocal(ctx context.Context, c Command, stdin io.Reader, stdout, stderr io
 	}
 
 	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// The process exited; only its pipes were still draining.
+		err = nil
+	}
 	result := Result{Err: err, Elapsed: time.Since(start)}
 	if cmd.ProcessState != nil {
 		result.ExitCode = cmd.ProcessState.ExitCode()
@@ -708,6 +741,14 @@ func applyIsolateMeta(result *Result, path string) {
 	}
 	if value, ok := metaFieldNumber(fields, "cg-oom-killed"); ok && value > 0 {
 		result.MemoryLimit = true
+	}
+	// The isolate host process collapses every child exit status into its own
+	// code 1; the real status survives only in the meta file.
+	if value, ok := metaFieldNumber(fields, "exitcode"); ok && value >= 0 && value <= 255 {
+		result.ExitCode = int(value)
+	}
+	if value, ok := metaFieldNumber(fields, "exitsig"); ok && value > 0 && value <= 127 {
+		result.ExitCode = 128 + int(value)
 	}
 }
 

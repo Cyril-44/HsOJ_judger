@@ -44,6 +44,9 @@ func (OutputOnlyExecutor) Execute(ctx context.Context, request Request) judge.Jo
 			break
 		}
 		answerBytes := answerSize(answer)
+		// The submitted answer is itself the contestant output artifact.
+		outputText, answerTruncated := artifactText(answer, judge.MaxArtifactBytes)
+		results[i].Output = outputText
 		if err := loadObject(request, *test.ExpectedOutput, expected); err != nil {
 			results[i] = objectCaseFailure(results[i], err)
 			_ = os.RemoveAll(caseDir)
@@ -74,6 +77,9 @@ func (OutputOnlyExecutor) Execute(ctx context.Context, request Request) judge.Jo
 			results[i].Verdict, results[i].Score, results[i].Message = judge.VerdictWrongAnswer, 0, outcome.Message
 		}
 		results[i].OutputBytes = answerBytes
+		if answerTruncated {
+			results[i].Message = noteArtifactTruncation(results[i].Message, "output")
+		}
 	}
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -132,3 +133,23 @@ func validCommunicationJob() Job {
 }
 
 const zeroSHA = "0000000000000000000000000000000000000000000000000000000000000000"
+
+func TestCaseResultArtifactLimits(t *testing.T) {
+	result := JobResult{JobID: "j", RunID: "r", Attempt: 1, Verdict: VerdictAccepted, CaseCount: 1,
+		StartedAt: time.Unix(1, 0), FinishedAt: time.Unix(2, 0),
+		CaseResults: []CaseResult{{JobID: "j", RunID: "r", CaseID: "a", CaseNo: 1,
+			Verdict: VerdictAccepted, Score: 100,
+			Output: strings.Repeat("x", MaxArtifactBytes), Feed: strings.Repeat("y", MaxArtifactBytes)}}}
+	if err := result.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	result.CaseResults[0].Output += "x"
+	if err := result.Validate(); err == nil {
+		t.Fatal("oversized output artifact was not rejected")
+	}
+	result.CaseResults[0].Output = "ok"
+	result.CaseResults[0].Feed += "y"
+	if err := result.Validate(); err == nil {
+		t.Fatal("oversized feed artifact was not rejected")
+	}
+}

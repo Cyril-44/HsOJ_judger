@@ -175,12 +175,19 @@ func runInteractiveCase(ctx context.Context, request Request, cfg judge.Interact
 	userStdout := filepath.Join(caseDir, "user.stdout")
 	userStderr := filepath.Join(caseDir, "user.stderr")
 	judgeStderr := filepath.Join(caseDir, "interactor.stderr")
+	feedPath := filepath.Join(caseDir, "feed")
 	userStdoutFile, err := os.OpenFile(userStdout, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		base.Verdict, base.Message = judge.VerdictSystemError, "prepare output capture failed"
 		return base
 	}
 	defer userStdoutFile.Close()
+	feedFile, err := os.OpenFile(feedPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		base.Verdict, base.Message = judge.VerdictSystemError, "prepare feed capture failed"
+		return base
+	}
+	defer feedFile.Close()
 	lease, err := leaseCPU(ctx, request)
 	if err != nil {
 		base.Verdict, base.Message = judge.VerdictSystemError, "cpu allocation failed"
@@ -202,7 +209,8 @@ func runInteractiveCase(ctx context.Context, request Request, cfg judge.Interact
 			},
 		},
 		{
-			Name: "interactor", Stdin: userToJudge.reader, Stdout: &startWriter{writer: judgeToUser.writer, start: signalStart},
+			Name: "interactor", Stdin: userToJudge.reader,
+			Stdout: &startWriter{writer: &teeWriter{pipe: judgeToUser.writer, capture: feedFile}, start: signalStart},
 			Command: sandbox.Command{
 				Program: interactorProgram, Args: interactorArgs, Dir: interactorDir, Limits: limits,
 				StderrPath: judgeStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
@@ -232,6 +240,18 @@ func runInteractiveCase(ctx context.Context, request Request, cfg judge.Interact
 	base.OutputBytes = fileSize(userStdout)
 	base.ExitCode = normalizeExitCode(userResult.ExitCode)
 	base.Stderr = boundedFileMessage(userStderr, 4096)
+	var outputTruncated, feedTruncated bool
+	base.Output, outputTruncated = artifactText(userStdout, judge.MaxArtifactBytes)
+	base.Feed, feedTruncated = artifactText(feedPath, judge.MaxArtifactBytes)
+	finish := func() judge.CaseResult {
+		if outputTruncated {
+			base.Message = noteArtifactTruncation(base.Message, "output")
+		}
+		if feedTruncated {
+			base.Message = noteArtifactTruncation(base.Message, "feed")
+		}
+		return base
+	}
 
 	// A non-zero submission status is a contestant runtime verdict; otherwise
 	// the trusted interactor decides acceptance. Exit 1 means wrong answer and
@@ -239,7 +259,7 @@ func runInteractiveCase(ctx context.Context, request Request, cfg judge.Interact
 	userVerdict, message := classifyExecution(userResult, userStderr)
 	if userVerdict != judge.VerdictAccepted {
 		base.Verdict, base.Message = userVerdict, message
-		return base
+		return finish()
 	}
 	switch {
 	case judgeResult.SandboxError:
@@ -255,7 +275,7 @@ func runInteractiveCase(ctx context.Context, request Request, cfg judge.Interact
 		base.Verdict = judge.VerdictSystemError
 		base.Message = "interactor failed"
 	}
-	return base
+	return finish()
 }
 
 type pipeEnd struct {
@@ -274,6 +294,15 @@ func (w *startWriter) Write(p []byte) (int, error) {
 		w.start()
 	}
 	return n, err
+}
+
+// Close lets the group runner propagate end-of-stream: when the wrapped pipe
+// closes, the peer reading it sees EOF instead of blocking forever.
+func (w *startWriter) Close() error {
+	if closer, ok := w.writer.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 type startReader struct {
