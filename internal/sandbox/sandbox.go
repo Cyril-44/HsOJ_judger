@@ -150,6 +150,7 @@ func runLocalGroup(ctx context.Context, processes []ProcessSpec) []ProcessResult
 				results[i] = ProcessResult{Name: spec.Name, Result: Result{SandboxError: true, Err: pipeErr}}
 				failedStart = true
 				cancel()
+				processCancel()
 				break
 			}
 			cmd.Stdin = childStdin
@@ -168,7 +169,7 @@ func runLocalGroup(ctx context.Context, processes []ProcessSpec) []ProcessResult
 		writer := &limitedGroupWriter{writer: stdout, limit: limit}
 		cmd.Stdout = writer
 		if spec.Command.StderrPath != "" {
-			f, err := os.OpenFile(spec.Command.StderrPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+			f, err := os.OpenFile(spec.Command.StderrPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 			if err == nil {
 				defer f.Close()
 				cmd.Stderr = &limitedGroupWriter{writer: f, limit: limit}
@@ -280,7 +281,7 @@ func runLocal(ctx context.Context, c Command, stdin io.Reader, stdout, stderr io
 	} else if c.StdoutFile != nil {
 		cmd.Stdout = &limitWriter{w: c.StdoutFile, limit: outputLimit(c)}
 	} else if c.StdoutPath != "" {
-		f, err := os.OpenFile(c.StdoutPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+		f, err := os.OpenFile(c.StdoutPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 		if err != nil {
 			return Result{SandboxError: true, Err: err}
 		}
@@ -295,7 +296,7 @@ func runLocal(ctx context.Context, c Command, stdin io.Reader, stdout, stderr io
 	if stderr != nil {
 		cmd.Stderr = stderr
 	} else if c.StderrPath != "" {
-		f, err := os.OpenFile(c.StderrPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+		f, err := os.OpenFile(c.StderrPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 		if err != nil {
 			return Result{SandboxError: true, Err: err}
 		}

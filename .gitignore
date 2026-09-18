@@ -1,2 +1,4 @@
 /bin
 judge-worker.log
+.env
+/judge-worker

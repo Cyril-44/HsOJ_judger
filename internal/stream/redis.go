@@ -156,7 +156,18 @@ func (p RedisDeadLetterPublisher) PublishDeadLetter(ctx context.Context, reason 
 	if p.Client == nil || p.Stream == "" {
 		return errors.New("redis dead-letter publisher is not configured")
 	}
-	inner, err := json.Marshal(map[string]string{"message_id": message.ID, "reason": reason})
+	// The original payload travels with the dead letter so the API can
+	// reconstruct what was rejected; it is bounded to keep Redis safe.
+	const maxPayload = 64 << 10
+	raw := message.Body
+	if len(raw) > maxPayload {
+		raw = raw[:maxPayload]
+	}
+	inner, err := json.Marshal(struct {
+		MessageID string `json:"message_id"`
+		Reason    string `json:"reason"`
+		Payload   string `json:"payload,omitempty"`
+	}{MessageID: message.ID, Reason: reason, Payload: string(raw)})
 	if err != nil {
 		return err
 	}

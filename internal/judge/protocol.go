@@ -1,6 +1,9 @@
-// Package judge contains version 2 of the API/Worker wire protocol. The worker
+// Package judge contains version 3 of the API/Worker wire protocol. The worker
 // treats these types as untrusted input and validates every field that is used
-// by the filesystem, compiler, sandbox, or result publisher.
+// by the object storage, compiler, sandbox, or result publisher.
+//
+// v3 delivers every artifact through the job's file table plus an S3/MinIO
+// storage pointer; jobs no longer carry server-local paths of any kind.
 package judge
 
 import (
@@ -8,30 +11,56 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 )
 
-const (
-	SchemaVersion = 2
+const SchemaVersion = 3
 
+const (
 	MessageTypeJob        = "judge.job"
 	MessageTypeJobResult  = "judge.job_result"
 	MessageTypeDeadLetter = "judge.job_dead_letter"
 )
 
+// Storage kinds. v3 ships exactly one adapter; the enum leaves room for a
+// future non-S3 backend without another protocol break.
 const (
-	TransferTempDirectory = "temp_directory"
-	TransferHTTPDownload  = "http_download"
-	TransferRemoteAdapter = "remote_adapter"
+	StorageMinio = "minio"
+)
 
-	ObjectTempFile = "temp_file"
-	ObjectHTTP     = "http_object"
-	ObjectRemote   = "remote_object"
+// File kinds partition the file table. Every reference in the job config is
+// validated against the declared kind, so a mis-tagged entry can never be
+// used as, say, a checker binary.
+const (
+	FileSource     = "source"
+	FileInput      = "input"
+	FileAnswer     = "answer"
+	FileChecker    = "checker"
+	FileInteractor = "interactor"
+	FileHarness    = "harness"
+	FileHeader     = "header"
+	FileWrap       = "wrap"
+)
+
+// Source roles.
+const (
+	RoleMain    = "main"
+	RolePartner = "partner"
+)
+
+// Checker kinds.
+const (
+	CheckerDefault = "default"
+	CheckerToken   = "token"
+	CheckerTestlib = "testlib"
+)
+
+// Communication modes.
+const (
+	CommunicationDualSource   = "dual_source"
+	CommunicationSingleSource = "single_source"
 )
 
 const (
@@ -61,12 +90,17 @@ const (
 	VerdictUnsupportedProblem Verdict = "system_error"
 )
 
-var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+var (
+	safeIDPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	objectKeySafe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,511}$`)
+	headerNameSafe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(h|hpp|hh)$`)
+	endpointPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}$`)
+	uuidPattern     = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+)
 
 const (
 	MaxTests        = 10000
 	MaxObjectBytes  = int64(512 << 20)
-	MaxPathBytes    = 1024
 	MaxDependencies = 64
 	MaxParticipants = 64
 	MaxCPUMs        = int64(300000)
@@ -79,19 +113,79 @@ const (
 	// MaxArtifactBytes is the soft cap for inline case artifacts (output/feed).
 	// Executors truncate before publishing; the API persists the full copy.
 	MaxArtifactBytes = 64 << 10
+	MaxFiles         = 1024
+	MaxSources       = 4
+	MaxHeaders       = 64
 )
 
-type TransferSpec struct {
+// StorageSpec is the non-secret pointer to the object storage backend.
+// Credentials are injected into the worker by its own environment and must
+// never travel inside a job.
+type StorageSpec struct {
 	Kind     string `json:"kind"`
-	RootPath string `json:"root_path,omitempty"`
-	BaseURL  string `json:"base_url,omitempty"`
+	Endpoint string `json:"endpoint"`
+	Bucket   string `json:"bucket"`
+	UseSSL   bool   `json:"use_ssl,omitempty"`
 }
 
-type ObjectRef struct {
-	TransferKind string `json:"transfer_kind"`
-	Path         string `json:"path"`
-	SHA256       string `json:"sha256"`
-	SizeBytes    int64  `json:"size_bytes"`
+// FileEntry describes one object in the job's file table. ID is the API-side
+// file uuid; ObjectKey is the S3 key inside the storage bucket.
+type FileEntry struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	ObjectKey string `json:"object_key"`
+	SHA256    string `json:"sha256"`
+	Bytes     int64  `json:"bytes"`
+}
+
+// SourceSpec binds a submission source role to a file-table entry.
+type SourceSpec struct {
+	Role    string `json:"role"`
+	FileID  string `json:"file_id"`
+	Entrypoint string `json:"entrypoint,omitempty"`
+}
+
+// TestCase references input and answer files by table id. Both are optional;
+// a missing reference is an empty input/answer.
+type TestCase struct {
+	CaseID  string  `json:"case_id"`
+	Group   string  `json:"group,omitempty"`
+	Input   string  `json:"input,omitempty"`
+	Answer  string  `json:"answer,omitempty"`
+	Weight  float64 `json:"weight,omitempty"`
+}
+
+// FileRef is the generic "reference by file id" shape used by configs.
+type FileRef struct {
+	FileID string `json:"file_id"`
+}
+
+type CheckerConfig struct {
+	Kind   string   `json:"kind,omitempty"`
+	Source *FileRef `json:"source,omitempty"`
+}
+
+type CommunicationConfig struct {
+	Mode    string   `json:"mode"`
+	Harness *FileRef `json:"harness,omitempty"`
+}
+
+type HeaderSpec struct {
+	Name   string `json:"name"`
+	FileID string `json:"file_id"`
+}
+
+type WrapConfig struct {
+	Prepend string `json:"prepend,omitempty"`
+	Append  string `json:"append,omitempty"`
+}
+
+type ProblemConfig struct {
+	Checker       *CheckerConfig       `json:"checker,omitempty"`
+	Interactor    *FileRef             `json:"interactor,omitempty"`
+	Communication *CommunicationConfig `json:"communication,omitempty"`
+	Headers       []HeaderSpec         `json:"headers,omitempty"`
+	Wrap          *WrapConfig          `json:"wrap,omitempty"`
 }
 
 type Limits struct {
@@ -140,60 +234,21 @@ func (l Limits) ProcessCount() int {
 	return l.Processes
 }
 
-type TestCase struct {
-	CaseID         string          `json:"case_id"`
-	Group          string          `json:"group,omitempty"`
-	DependsOn      []string        `json:"depends_on,omitempty"`
-	Weight         float64         `json:"weight,omitempty"`
-	Input          *ObjectRef      `json:"input,omitempty"`
-	ExpectedOutput *ObjectRef      `json:"expected_output,omitempty"`
-	Checker        json.RawMessage `json:"checker,omitempty"`
-}
-
 type Job struct {
-	JobID          string          `json:"job_id"`
-	SubmissionID   string          `json:"submission_id"`
-	RevisionNo     int64           `json:"revision_no"`
-	RunID          string          `json:"run_id"`
-	Attempt        int             `json:"attempt"`
-	ProblemID      string          `json:"problem_id"`
-	ProblemType    string          `json:"problem_type"`
-	Language       string          `json:"language,omitempty"`
-	Source         ObjectRef       `json:"source"`
-	Entrypoint     string          `json:"entrypoint,omitempty"`
-	Tests          []TestCase      `json:"tests"`
-	Limits         Limits          `json:"limits,omitempty"`
-	Transfer       TransferSpec    `json:"transfer"`
-	Checker        json.RawMessage `json:"checker,omitempty"`
-	ExecutorConfig json.RawMessage `json:"executor_config,omitempty"`
-	CreatedAt      time.Time       `json:"created_at,omitempty"`
-}
-
-type InteractiveConfig struct {
-	Interactor         ObjectRef `json:"interactor"`
-	Language           string    `json:"language,omitempty"`
-	HandshakeTimeoutMs int64     `json:"handshake_timeout_ms,omitempty"`
-	Protocol           string    `json:"protocol,omitempty"`
-	InputTo            string    `json:"input_to,omitempty"`
-	UserArgs           []string  `json:"user_args,omitempty"`
-	InteractorArgs     []string  `json:"interactor_args,omitempty"`
-}
-
-type ParticipantSpec struct {
-	Role     string    `json:"role"`
-	Language string    `json:"language,omitempty"`
-	Source   ObjectRef `json:"source"`
-	Args     []string  `json:"args,omitempty"`
-}
-
-type CommunicationConfig struct {
-	Participants       int               `json:"participants"`
-	Roles              []ParticipantSpec `json:"roles,omitempty"`
-	Turns              int               `json:"turns,omitempty"`
-	Transport          string            `json:"transport,omitempty"`
-	Handshake          string            `json:"handshake,omitempty"`
-	HandshakeTimeoutMs int64             `json:"handshake_timeout_ms,omitempty"`
-	ServerRole         string            `json:"server_role,omitempty"`
+	JobID        string        `json:"job_id"`
+	SubmissionID string        `json:"submission_id,omitempty"`
+	RunID        string        `json:"run_id"`
+	Attempt      int           `json:"attempt"`
+	ProblemID    string        `json:"problem_id,omitempty"`
+	ProblemType  string        `json:"problem_type"`
+	Language     string        `json:"language,omitempty"`
+	Storage      StorageSpec   `json:"storage"`
+	Files        []FileEntry   `json:"files"`
+	Sources      []SourceSpec  `json:"sources,omitempty"`
+	Tests        []TestCase    `json:"tests"`
+	Limits       Limits        `json:"limits,omitempty"`
+	Config       ProblemConfig `json:"config"`
+	CreatedAt    time.Time     `json:"created_at,omitempty"`
 }
 
 type CaseResult struct {
@@ -263,27 +318,94 @@ func Decode(data []byte) (Job, error) {
 	return j, nil
 }
 
+// File returns the file-table entry for id and verifies its declared kind.
+func (j Job) File(id, kind string) (FileEntry, error) {
+	if id == "" {
+		return FileEntry{}, errors.New("file reference is empty")
+	}
+	for _, entry := range j.Files {
+		if entry.ID != id {
+			continue
+		}
+		if entry.Kind != kind {
+			return FileEntry{}, fmt.Errorf("file %s has kind %q, want %q", shortID(id), entry.Kind, kind)
+		}
+		return entry, nil
+	}
+	return FileEntry{}, fmt.Errorf("file %s is not in the file table", shortID(id))
+}
+
+// shortID keeps object identifiers out of logs while staying recognizable.
+func shortID(id string) string {
+	if len(id) <= 12 {
+		return id
+	}
+	return id[:12]
+}
+
 func (j Job) Validate() error {
 	if !safeID(j.JobID) {
 		return errors.New("job_id is required and must be safe")
 	}
-	if !safeID(j.SubmissionID) {
-		return errors.New("submission_id is required and must be safe")
-	}
 	if !safeID(j.RunID) {
 		return errors.New("run_id is required and must be safe")
-	}
-	if j.RevisionNo < 0 {
-		return errors.New("revision_no must not be negative")
 	}
 	if j.Attempt <= 0 {
 		return errors.New("attempt must be positive")
 	}
-	if !safeID(j.ProblemID) {
-		return errors.New("problem_id is required and must be safe")
+	if j.ProblemID != "" && !safeID(j.ProblemID) {
+		return errors.New("problem_id must be safe")
 	}
-	if !safeID(j.ProblemType) {
-		return errors.New("problem_type is required and must be safe")
+	if j.SubmissionID != "" && !safeID(j.SubmissionID) {
+		return errors.New("submission_id must be safe")
+	}
+	switch j.ProblemType {
+	case ProblemTraditional, ProblemInteractive, ProblemCommunication, ProblemOutputOnly:
+	default:
+		return fmt.Errorf("unsupported problem_type %q", j.ProblemType)
+	}
+	if err := validateStorage(j.Storage); err != nil {
+		return err
+	}
+	if len(j.Files) == 0 {
+		return errors.New("the file table is empty")
+	}
+	if len(j.Files) > MaxFiles {
+		return fmt.Errorf("the file table must not exceed %d entries", MaxFiles)
+	}
+	seen := make(map[string]bool, len(j.Files))
+	for _, entry := range j.Files {
+		if !uuidPattern.MatchString(entry.ID) {
+			return fmt.Errorf("file id %q must be a lowercase uuid", shortID(entry.ID))
+		}
+		if seen[entry.ID] {
+			return fmt.Errorf("duplicate file id %s", shortID(entry.ID))
+		}
+		seen[entry.ID] = true
+		if !validFileKind(entry.Kind) {
+			return fmt.Errorf("file %s has unsupported kind %q", shortID(entry.ID), entry.Kind)
+		}
+		if !objectKeySafe.MatchString(entry.ObjectKey) || strings.Contains(entry.ObjectKey, "//") ||
+			strings.Contains(entry.ObjectKey, "..") {
+			return fmt.Errorf("file %s has an unsafe object key", shortID(entry.ID))
+		}
+		if err := validateDigest(entry.SHA256); err != nil {
+			return fmt.Errorf("file %s sha256: %w", shortID(entry.ID), err)
+		}
+		if entry.Bytes < 0 || entry.Bytes > MaxObjectBytes {
+			return fmt.Errorf("file %s size is outside the allowed range", shortID(entry.ID))
+		}
+	}
+	if len(j.Sources) > MaxSources {
+		return fmt.Errorf("sources must not exceed %d entries", MaxSources)
+	}
+	for i, source := range j.Sources {
+		if source.Role == "" {
+			return fmt.Errorf("sources[%d].role is required", i)
+		}
+		if _, err := j.File(source.FileID, FileSource); err != nil {
+			return fmt.Errorf("sources[%d]: %w", i, err)
+		}
 	}
 	if len(j.Tests) == 0 {
 		return errors.New("at least one test case is required")
@@ -291,90 +413,210 @@ func (j Job) Validate() error {
 	if len(j.Tests) > MaxTests {
 		return fmt.Errorf("tests must not exceed %d items", MaxTests)
 	}
-	if len(j.ExecutorConfig) > MaxConfigBytes {
-		return fmt.Errorf("executor_config must not exceed %d bytes", MaxConfigBytes)
-	}
-	if len(j.Checker) > MaxCheckerBytes {
-		return fmt.Errorf("checker must not exceed %d bytes", MaxCheckerBytes)
-	}
-	if err := validateObject(j.Source, j.Transfer.Kind); err != nil {
-		return fmt.Errorf("source: %w", err)
-	}
-	if strings.TrimSpace(j.Language) == "" &&
-		(j.ProblemType == ProblemTraditional || j.ProblemType == ProblemInteractive || j.ProblemType == ProblemCommunication) {
-		return errors.New("language is required")
-	}
-	if len(j.Language) > 64 || len(j.Entrypoint) > MaxPathBytes {
-		return errors.New("language or entrypoint is too long")
-	}
-	if j.Entrypoint != "" && !ValidRelativePath(j.Entrypoint) {
-		return errors.New("entrypoint must be a safe relative path")
-	}
-
-	seen := make(map[string]bool, len(j.Tests))
-	for i := range j.Tests {
-		c := &j.Tests[i]
-		if !safeID(c.CaseID) {
-			return fmt.Errorf("tests[%d].case_id is required and must be safe", i)
-		}
-		if seen[c.CaseID] {
-			return fmt.Errorf("duplicate case_id %q", c.CaseID)
-		}
-		seen[c.CaseID] = true
-		if c.Weight < 0 {
-			return fmt.Errorf("tests[%d].weight must not be negative", i)
-		}
-		if c.Weight > 1_000_000 {
-			return fmt.Errorf("tests[%d].weight is too large", i)
-		}
-		if c.Group != "" && !safeID(c.Group) {
-			return fmt.Errorf("tests[%d].group is invalid", i)
-		}
-		if len(c.DependsOn) > MaxDependencies {
-			return fmt.Errorf("tests[%d].depends_on is too large", i)
-		}
-		for _, dependency := range c.DependsOn {
-			if !safeID(dependency) {
-				return fmt.Errorf("tests[%d].depends_on contains an invalid case id", i)
-			}
-		}
-		if c.Input != nil {
-			if err := validateObject(*c.Input, j.Transfer.Kind); err != nil {
-				return fmt.Errorf("tests[%d].input: %w", i, err)
-			}
-		}
-		if c.ExpectedOutput != nil {
-			if err := validateObject(*c.ExpectedOutput, j.Transfer.Kind); err != nil {
-				return fmt.Errorf("tests[%d].expected_output: %w", i, err)
-			}
-		}
-		if len(c.Checker) > 0 && !json.Valid(c.Checker) {
-			return fmt.Errorf("tests[%d].checker is invalid JSON", i)
-		}
-		if len(c.Checker) > MaxCheckerBytes {
-			return fmt.Errorf("tests[%d].checker is too large", i)
-		}
-	}
-	if err := validateDependencies(j.Tests, seen); err != nil {
-		return err
-	}
-	if err := j.validateByProblem(); err != nil {
-		return err
-	}
-	if len(j.Checker) > 0 && !json.Valid(j.Checker) {
-		return errors.New("checker is invalid JSON")
-	}
-	if len(j.ExecutorConfig) > 0 && !json.Valid(j.ExecutorConfig) {
-		return errors.New("executor_config is invalid JSON")
+	if len(j.Language) > 64 {
+		return errors.New("language is too long")
 	}
 	if err := validateLimits(j.Limits); err != nil {
 		return fmt.Errorf("limits: %w", err)
 	}
-	if err := validateTransfer(j.Transfer); err != nil {
+	if err := j.validateTests(); err != nil {
 		return err
 	}
-	if j.Transfer.Kind == TransferTempDirectory && filepath.Clean(j.Transfer.RootPath) != j.ExpectedTempRoot() {
-		return errors.New("temp_directory root_path must match submission_id and revision_no")
+	if err := j.validateConfig(); err != nil {
+		return err
+	}
+	return j.validateByProblem()
+}
+
+func validateStorage(s StorageSpec) error {
+	if s.Kind != StorageMinio {
+		return fmt.Errorf("unsupported storage kind %q", s.Kind)
+	}
+	if !endpointPattern.MatchString(s.Endpoint) {
+		return errors.New("storage endpoint must be host:port")
+	}
+	if !safeID(s.Bucket) {
+		return errors.New("storage bucket is required and must be safe")
+	}
+	return nil
+}
+
+func validFileKind(kind string) bool {
+	switch kind {
+	case FileSource, FileInput, FileAnswer, FileChecker, FileInteractor, FileHarness, FileHeader, FileWrap:
+		return true
+	}
+	return false
+}
+
+func (j Job) validateTests() error {
+	seen := make(map[string]bool, len(j.Tests))
+	for i := range j.Tests {
+		test := &j.Tests[i]
+		if !safeID(test.CaseID) {
+			return fmt.Errorf("tests[%d].case_id is required and must be safe", i)
+		}
+		if seen[test.CaseID] {
+			return fmt.Errorf("duplicate case_id %q", test.CaseID)
+		}
+		seen[test.CaseID] = true
+		if test.Group != "" && !safeID(test.Group) {
+			return fmt.Errorf("tests[%d].group is invalid", i)
+		}
+		if test.Weight < 0 || test.Weight > 1_000_000 {
+			return fmt.Errorf("tests[%d].weight is outside the allowed range", i)
+		}
+		if test.Input != "" {
+			if _, err := j.File(test.Input, FileInput); err != nil {
+				return fmt.Errorf("tests[%d].input: %w", i, err)
+			}
+		}
+		if test.Answer != "" {
+			if _, err := j.File(test.Answer, FileAnswer); err != nil {
+				return fmt.Errorf("tests[%d].answer: %w", i, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (j Job) validateConfig() error {
+	if j.Config.Checker != nil {
+		switch j.Config.Checker.Kind {
+		case "", CheckerDefault:
+			if j.Config.Checker.Source != nil {
+				return errors.New("built-in checker must not reference a source file")
+			}
+		case CheckerToken:
+			if j.Config.Checker.Source != nil {
+				return errors.New("built-in checker must not reference a source file")
+			}
+		case CheckerTestlib:
+			if j.Config.Checker.Source == nil {
+				return errors.New("testlib checker requires a source file")
+			}
+			if _, err := j.File(j.Config.Checker.Source.FileID, FileChecker); err != nil {
+				return fmt.Errorf("checker.source: %w", err)
+			}
+		default:
+			return fmt.Errorf("unsupported checker kind %q", j.Config.Checker.Kind)
+		}
+	}
+	if j.Config.Interactor != nil {
+		if _, err := j.File(j.Config.Interactor.FileID, FileInteractor); err != nil {
+			return fmt.Errorf("interactor: %w", err)
+		}
+	}
+	if j.Config.Communication != nil {
+		switch j.Config.Communication.Mode {
+		case CommunicationDualSource, CommunicationSingleSource:
+		default:
+			return fmt.Errorf("unsupported communication mode %q", j.Config.Communication.Mode)
+		}
+		if j.Config.Communication.Harness != nil {
+			if _, err := j.File(j.Config.Communication.Harness.FileID, FileHarness); err != nil {
+				return fmt.Errorf("communication.harness: %w", err)
+			}
+		}
+	}
+	if len(j.Config.Headers) > MaxHeaders {
+		return fmt.Errorf("headers must not exceed %d entries", MaxHeaders)
+	}
+	names := make(map[string]bool, len(j.Config.Headers))
+	for i, header := range j.Config.Headers {
+		if !headerNameSafe.MatchString(header.Name) {
+			return fmt.Errorf("headers[%d].name must be a safe header file name", i)
+		}
+		if names[header.Name] {
+			return fmt.Errorf("duplicate header name %q", header.Name)
+		}
+		names[header.Name] = true
+		if _, err := j.File(header.FileID, FileHeader); err != nil {
+			return fmt.Errorf("headers[%d]: %w", i, err)
+		}
+	}
+	if j.Config.Wrap != nil {
+		if j.Config.Wrap.Prepend != "" {
+			if _, err := j.File(j.Config.Wrap.Prepend, FileWrap); err != nil {
+				return fmt.Errorf("wrap.prepend: %w", err)
+			}
+		}
+		if j.Config.Wrap.Append != "" {
+			if _, err := j.File(j.Config.Wrap.Append, FileWrap); err != nil {
+				return fmt.Errorf("wrap.append: %w", err)
+			}
+		}
+		if j.Config.Wrap.Prepend == "" && j.Config.Wrap.Append == "" {
+			return errors.New("wrap must reference at least one file")
+		}
+	}
+	return nil
+}
+
+func (j Job) validateByProblem() error {
+	switch j.ProblemType {
+	case ProblemTraditional:
+		if err := j.requireSources(1, RoleMain); err != nil {
+			return err
+		}
+		if strings.TrimSpace(j.Language) == "" {
+			return errors.New("language is required")
+		}
+	case ProblemOutputOnly:
+		if err := j.requireSources(1, RoleMain); err != nil {
+			return err
+		}
+	case ProblemInteractive:
+		if err := j.requireSources(1, RoleMain); err != nil {
+			return err
+		}
+		if strings.TrimSpace(j.Language) == "" {
+			return errors.New("language is required")
+		}
+		if j.Config.Interactor == nil {
+			return errors.New("interactive requires config.interactor")
+		}
+	case ProblemCommunication:
+		if strings.TrimSpace(j.Language) == "" {
+			return errors.New("language is required")
+		}
+		if j.Config.Interactor == nil {
+			return errors.New("communication requires config.interactor")
+		}
+		if j.Config.Communication == nil {
+			return errors.New("communication requires config.communication.mode")
+		}
+		switch j.Config.Communication.Mode {
+		case CommunicationDualSource:
+			if err := j.requireSources(2, RoleMain, RolePartner); err != nil {
+				return err
+			}
+		case CommunicationSingleSource:
+			if err := j.requireSources(1, RoleMain); err != nil {
+				return err
+			}
+			if j.Config.Communication.Harness == nil {
+				return errors.New("single_source communication requires config.communication.harness")
+			}
+		}
+	}
+	return nil
+}
+
+func (j Job) requireSources(count int, roles ...string) error {
+	if len(j.Sources) != count {
+		return fmt.Errorf("problem type requires exactly %d source(s)", count)
+	}
+	seen := make(map[string]bool, count)
+	for _, source := range j.Sources {
+		if !seen[source.Role] {
+			seen[source.Role] = true
+		}
+	}
+	for _, role := range roles {
+		if !seen[role] {
+			return fmt.Errorf("sources must include role %q", role)
+		}
 	}
 	return nil
 }
@@ -421,307 +663,19 @@ func (j Job) CanProduceResult() bool {
 	return true
 }
 
-func validateDependencies(tests []TestCase, seen map[string]bool) error {
-	state := make([]uint8, len(tests))
-	index := make(map[string]int, len(tests))
-	for i, test := range tests {
-		index[test.CaseID] = i
+func validateDigest(value string) error {
+	if len(value) != 64 {
+		return errors.New("digest must be 64 hexadecimal characters")
 	}
-	var visit func(int) error
-	visit = func(i int) error {
-		switch state[i] {
-		case 1:
-			return fmt.Errorf("test dependency cycle at %q", tests[i].CaseID)
-		case 2:
-			return nil
-		}
-		state[i] = 1
-		for _, dependency := range tests[i].DependsOn {
-			if dependency == tests[i].CaseID {
-				return fmt.Errorf("test %q depends on itself", tests[i].CaseID)
-			}
-			if !seen[dependency] {
-				return fmt.Errorf("test %q depends on unknown case %q", tests[i].CaseID, dependency)
-			}
-			if err := visit(index[dependency]); err != nil {
-				return err
-			}
-		}
-		state[i] = 2
-		return nil
-	}
-	for i := range tests {
-		if err := visit(i); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (j Job) validateByProblem() error {
-	switch j.ProblemType {
-	case ProblemTraditional:
-		for i := range j.Tests {
-			if j.Tests[i].Input == nil || j.Tests[i].ExpectedOutput == nil {
-				return fmt.Errorf("traditional test %q requires input and expected_output", j.Tests[i].CaseID)
-			}
-		}
-	case ProblemOutputOnly:
-		for i := range j.Tests {
-			if j.Tests[i].Input != nil {
-				return fmt.Errorf("output-only test %q must not carry input", j.Tests[i].CaseID)
-			}
-			if j.Tests[i].ExpectedOutput == nil {
-				return fmt.Errorf("output-only test %q requires expected_output", j.Tests[i].CaseID)
-			}
-		}
-	case ProblemInteractive:
-		var cfg InteractiveConfig
-		if err := decodeStrict(j.ExecutorConfig, &cfg); err != nil {
-			return fmt.Errorf("interactive executor_config: %w", err)
-		}
-		if err := validateObject(cfg.Interactor, j.Transfer.Kind); err != nil {
-			return fmt.Errorf("interactor: %w", err)
-		}
-		if strings.TrimSpace(cfg.Language) == "" {
-			return errors.New("interactor language is required")
-		}
-		if cfg.Protocol != "stdio" {
-			return fmt.Errorf("unsupported interactive protocol %q", cfg.Protocol)
-		}
-		if cfg.InputTo != "user" && cfg.InputTo != "interactor" && cfg.InputTo != "none" {
-			return fmt.Errorf("unsupported interactive input_to %q", cfg.InputTo)
-		}
-		if cfg.HandshakeTimeoutMs <= 0 {
-			return errors.New("interactive handshake_timeout_ms must be positive")
-		}
-		if err := validateArgs("interactive user_args", cfg.UserArgs); err != nil {
-			return err
-		}
-		if err := validateArgs("interactive interactor_args", cfg.InteractorArgs); err != nil {
-			return err
-		}
-	case ProblemCommunication:
-		var cfg CommunicationConfig
-		if err := decodeStrict(j.ExecutorConfig, &cfg); err != nil {
-			return fmt.Errorf("communication executor_config: %w", err)
-		}
-		if cfg.Participants < 2 {
-			return errors.New("communication requires at least two participants")
-		}
-		if len(cfg.Roles) == 0 {
-			return errors.New("communication roles are required")
-		}
-		if len(cfg.Roles) != cfg.Participants {
-			return errors.New("communication roles and participants must match")
-		}
-		if cfg.Participants > MaxParticipants {
-			return fmt.Errorf("communication participants must not exceed %d", MaxParticipants)
-		}
-		seenRoles := map[string]bool{}
-		for i, role := range cfg.Roles {
-			if !safeID(role.Role) {
-				return fmt.Errorf("communication roles[%d].role is invalid", i)
-			}
-			if seenRoles[role.Role] {
-				return fmt.Errorf("duplicate communication role %q", role.Role)
-			}
-			seenRoles[role.Role] = true
-			if strings.TrimSpace(role.Language) == "" {
-				return fmt.Errorf("communication roles[%d].language is required", i)
-			}
-			if err := validateObject(role.Source, j.Transfer.Kind); err != nil {
-				return fmt.Errorf("communication roles[%d].source: %w", i, err)
-			}
-			if err := validateArgs(fmt.Sprintf("communication roles[%d].args", i), role.Args); err != nil {
-				return err
-			}
-		}
-		if cfg.Transport != "pipes" && cfg.Transport != "socket" {
-			return fmt.Errorf("unsupported communication transport %q", cfg.Transport)
-		}
-		if cfg.Turns <= 0 {
-			return errors.New("communication turns must be positive")
-		}
-		if cfg.ServerRole != "" && !seenRoles[cfg.ServerRole] {
-			return fmt.Errorf("communication server_role %q is unknown", cfg.ServerRole)
-		}
-		if cfg.Handshake != "none" && cfg.Handshake != "hello" {
-			return fmt.Errorf("unsupported communication handshake %q", cfg.Handshake)
-		}
-		if cfg.HandshakeTimeoutMs <= 0 {
-			return errors.New("communication handshake_timeout_ms must be positive")
-		}
-		if cfg.Transport == "socket" && cfg.Handshake != "hello" {
-			return errors.New("socket communication requires hello handshake")
-		}
-	}
-	return nil
-}
-
-func validateArgs(name string, values []string) error {
-	if len(values) > 64 {
-		return fmt.Errorf("%s contains too many arguments", name)
-	}
-	for _, value := range values {
-		if len(value) > 4096 || strings.Contains(value, "\x00") {
-			return fmt.Errorf("%s contains an invalid argument", name)
-		}
-	}
-	return nil
-}
-
-func validateTransfer(t TransferSpec) error {
-	switch t.Kind {
-	case TransferTempDirectory:
-		if t.RootPath == "" {
-			return errors.New("temp_directory requires root_path")
-		}
-		clean := filepath.Clean(t.RootPath)
-		parent, submission := filepath.Split(filepath.Dir(clean))
-		revision, err := strconv.ParseInt(filepath.Base(clean), 10, 64)
-		if filepath.Clean(parent) != "/tmp/problem" || !safeID(submission) || err != nil || revision < 0 {
-			return errors.New("temp_directory root_path must be /tmp/problem/<submission_id>/<revision_no>")
-		}
-	case TransferHTTPDownload:
-		if t.BaseURL == "" {
-			return errors.New("http_download requires base_url")
-		}
-	case TransferRemoteAdapter:
-		// A deployment may inject a named adapter in the Worker service.
-	default:
-		return fmt.Errorf("unsupported transfer kind %q", t.Kind)
-	}
-	return nil
-}
-
-func validateObject(ref ObjectRef, transferKind string) error {
-	if ref.Path == "" {
-		return errors.New("path is required")
-	}
-	if len(ref.Path) > MaxPathBytes {
-		return errors.New("object path is too long")
-	}
-	if !ValidRelativePath(ref.Path) {
-		return fmt.Errorf("unsafe object path %q", ref.Path)
-	}
-	if len(ref.SHA256) != 64 || strings.ToLower(ref.SHA256) != ref.SHA256 {
-		return errors.New("sha256 must be 64 lowercase hexadecimal characters")
-	}
-	for _, ch := range ref.SHA256 {
+	for _, ch := range value {
 		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
-			return errors.New("sha256 must be hexadecimal")
+			return errors.New("digest must be lowercase hexadecimal")
 		}
-	}
-	if ref.SizeBytes < 0 {
-		return errors.New("size_bytes must not be negative")
-	}
-	if ref.SizeBytes > MaxObjectBytes {
-		return errors.New("size_bytes is too large")
-	}
-	expectedKind := ObjectTempFile
-	switch transferKind {
-	case TransferHTTPDownload:
-		expectedKind = ObjectHTTP
-	case TransferRemoteAdapter:
-		expectedKind = ObjectRemote
-	}
-	if ref.TransferKind != expectedKind {
-		return fmt.Errorf("object transfer_kind must be %s", expectedKind)
 	}
 	return nil
-}
-
-func ValidRelativePath(p string) bool {
-	if p == "" || p == "." || p == ".." || strings.Contains(p, "\x00") || strings.Contains(p, "\\") {
-		return false
-	}
-	if filepath.IsAbs(p) || !pathHasParentSegment(p) || strings.Contains(p, "//") {
-		return false
-	}
-	return filepath.ToSlash(filepath.Clean(p)) == p
-}
-
-func pathHasParentSegment(p string) bool {
-	for _, part := range strings.Split(p, "/") {
-		if part == ".." || part == "." {
-			return false
-		}
-	}
-	return true
 }
 
 func safeID(id string) bool { return safeIDPattern.MatchString(id) }
-
-func decodeStrict(data []byte, target any) error {
-	if len(data) == 0 {
-		return errors.New("is required")
-	}
-	dec := json.NewDecoder(strings.NewReader(string(data)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(target); err != nil {
-		return err
-	}
-	if dec.More() {
-		return errors.New("has trailing data")
-	}
-	return nil
-}
-
-// ExpectedTempRoot returns the only root accepted for the temp_directory
-// transfer adapter. It is part of the protocol, not an executor path.
-func (j Job) ExpectedTempRoot() string {
-	if j.SubmissionID == "" {
-		return ""
-	}
-	return filepath.Clean("/tmp/problem/" + j.SubmissionID + "/" + strconv.FormatInt(j.RevisionNo, 10))
-}
-
-// ResolveTempObject returns ref.Path securely joined to this job's immutable
-// transfer root. Symlinks and paths outside the root are rejected.
-func (j Job) ResolveTempObject(ref ObjectRef) (string, error) {
-	if j.Transfer.Kind != TransferTempDirectory {
-		return "", fmt.Errorf("job transfer kind is %q, not temp_directory", j.Transfer.Kind)
-	}
-	if ref.TransferKind != ObjectTempFile {
-		return "", fmt.Errorf("object transfer_kind is %q, not temp_file", ref.TransferKind)
-	}
-	if err := validateObject(ref, j.Transfer.Kind); err != nil {
-		return "", err
-	}
-	root := j.ExpectedTempRoot()
-	if filepath.Clean(j.Transfer.RootPath) != root {
-		return "", fmt.Errorf("temp transfer root is outside the submission revision directory")
-	}
-	info, err := os.Lstat(root)
-	if err != nil {
-		return "", fmt.Errorf("inspect transfer root: %w", err)
-	}
-	if !info.IsDir() {
-		return "", errors.New("transfer root is not a directory")
-	}
-	absolute := filepath.Join(root, filepath.FromSlash(ref.Path))
-	current := root
-	parts := strings.Split(ref.Path, "/")
-	for i, part := range parts {
-		current = filepath.Join(current, part)
-		info, err := os.Lstat(current)
-		if err != nil {
-			return "", fmt.Errorf("inspect object component %d: %w", i, err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", errors.New("symlink in object path")
-		}
-		if i < len(parts)-1 && !info.IsDir() {
-			return "", errors.New("object parent is not a directory")
-		}
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err == nil && resolvedRoot != root {
-		return "", errors.New("transfer root changed")
-	}
-	return absolute, nil
-}
 
 func (r *JobResult) Validate() error {
 	if !safeID(r.JobID) || !safeID(r.RunID) || r.Attempt <= 0 {

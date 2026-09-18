@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -24,11 +26,16 @@ import (
 	"github.com/cyril/HsOJ_judger/internal/sandbox"
 	"github.com/cyril/HsOJ_judger/internal/scheduler"
 	"github.com/cyril/HsOJ_judger/internal/stream"
+	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
 )
 
 func main() {
 	logger := observability.StdLogger{Logger: log.Default()}
+	if err := loadEnv(".env"); err != nil {
+		logger.Error("cannot load .env; check file permissions and syntax")
+		os.Exit(2)
+	}
 	redisURL := envOr("REDIS_URL", "")
 	if redisURL == "" {
 		logger.Error("REDIS_URL is required; refusing to start without Redis Streams")
@@ -102,14 +109,22 @@ func main() {
 	if maxConcurrent > len(cpus) {
 		maxConcurrent = len(cpus)
 	}
+	minioLoader, err := configureStorage()
+	if err != nil {
+		logger.Error("object storage configuration failed", "error", err)
+		os.Exit(2)
+	}
+	testlibDir, testlibSHA, err := prepareTestlib()
+	if err != nil {
+		logger.Error("testlib configuration failed", "error", err)
+		os.Exit(2)
+	}
 	service := runtime.JudgeService{
 		Executors: executorRegistry(), Compiler: compilerService,
-		Objects: object.NewRegistry(object.TempDirectoryLoader{}, object.HTTPDownloader{
-			AllowedHosts: hostSet(os.Getenv("JUDGE_OBJECT_HOSTS")),
-			MaxBytes:     int64(envInt("JUDGE_MAX_OBJECT_BYTES", 512<<20)),
-		}),
-		Runner: runner, GroupRunner: groupRunner, Allocator: scheduler.NewCPUAllocator(cpus),
+		Objects:   object.NewRegistry(minioLoader),
+		Runner:    runner, GroupRunner: groupRunner, Allocator: scheduler.NewCPUAllocator(cpus),
 		WorkRoot: workRoot, MaxConcurrent: maxConcurrent,
+		TestlibDir: testlibDir, TestlibSHA: testlibSHA,
 	}
 	consumerName := envOr("JUDGE_CONSUMER", hostname())
 	consumer := &stream.RedisConsumer{
@@ -134,6 +149,16 @@ func main() {
 		logger.Error("judge worker stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+// loadEnv preserves existing environment variables and allows deployments
+// configured entirely through the environment to omit the file.
+func loadEnv(path string) error {
+	err := godotenv.Load(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func executorRegistry() *executor.Registry {
@@ -252,7 +277,7 @@ func absoluteProgram(program string) (string, error) {
 }
 
 func defaultToolchainTag() string {
-	return "declarative-config-v2"
+	return "declarative-config-v3"
 }
 
 func hostname() string {
@@ -321,16 +346,6 @@ func validateCPUs(cpus []int) error {
 	return nil
 }
 
-func hostSet(value string) map[string]bool {
-	result := make(map[string]bool)
-	for _, item := range strings.Split(value, ",") {
-		item = strings.ToLower(strings.TrimSpace(item))
-		if item != "" {
-			result[item] = true
-		}
-	}
-	return result
-}
 
 func preparePrivateRoot(raw string) error {
 	if raw == "" {
@@ -374,4 +389,40 @@ func hasPlaceholders(values []string, names ...string) bool {
 		}
 	}
 	return true
+}
+
+// configureStorage builds the MinIO loader from worker-private credentials.
+// Jobs carry only the non-secret endpoint/bucket pointer; the keys never
+// travel inside a job message.
+func configureStorage() (*object.MinioLoader, error) {
+	accessKey := strings.TrimSpace(os.Getenv("JUDGE_S3_ACCESS_KEY"))
+	secretKey := strings.TrimSpace(os.Getenv("JUDGE_S3_SECRET_KEY"))
+	if accessKey == "" || secretKey == "" {
+		return nil, errors.New("JUDGE_S3_ACCESS_KEY and JUDGE_S3_SECRET_KEY are required")
+	}
+	return &object.MinioLoader{
+		AccessKey: accessKey,
+		SecretKey: secretKey,
+		Region:    envOr("JUDGE_S3_REGION", ""),
+		GetTimeout: envDuration("JUDGE_S3_GET_TIMEOUT", 60*time.Second),
+	}, nil
+}
+
+// prepareTestlib resolves the vendored testlib.h directory and its digest.
+func prepareTestlib() (string, string, error) {
+	dir := envOr("JUDGE_TESTLIB_DIR", "assets/testlib")
+	if !filepath.IsAbs(dir) {
+		if absolute, err := filepath.Abs(dir); err == nil {
+			dir = absolute
+		} else {
+			return "", "", err
+		}
+	}
+	header := filepath.Join(dir, "testlib.h")
+	data, err := os.ReadFile(header)
+	if err != nil {
+		return "", "", fmt.Errorf("testlib.h is unavailable: %w", err)
+	}
+	sum := sha256.Sum256(data)
+	return dir, hex.EncodeToString(sum[:]), nil
 }

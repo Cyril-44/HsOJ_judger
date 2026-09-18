@@ -2,7 +2,9 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -11,7 +13,6 @@ import (
 	"github.com/cyril/HsOJ_judger/internal/checker"
 	"github.com/cyril/HsOJ_judger/internal/compiler"
 	"github.com/cyril/HsOJ_judger/internal/judge"
-	"github.com/cyril/HsOJ_judger/internal/object"
 	"github.com/cyril/HsOJ_judger/internal/sandbox"
 	"github.com/cyril/HsOJ_judger/internal/scheduler"
 )
@@ -31,17 +32,76 @@ func (TraditionalExecutor) Execute(ctx context.Context, request Request) judge.J
 		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, "language is not configured"), start, time.Now())
 	}
 
-	build, outcome := compileSubmission(ctx, request, definition)
+	unit, err := assembleUnit(ctx, request.Files, job, judge.RoleMain, definition.Extension)
+	if err != nil {
+		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, fetchFailure(err)), start, time.Now())
+	}
+	build, outcome := compileAssembled(ctx, request, job.Language, definition, unit, "objects")
 	if build == nil {
 		return compileTerminal(job, outcome, start)
 	}
 	defer build.Cleanup()
 
-	results := runTraditionalCases(ctx, request, build)
+	checkerPlan, err := prepareChecker(ctx, request)
+	if err != nil {
+		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, err.Error()), start, time.Now())
+	}
+	if checkerPlan.build != nil {
+		defer checkerPlan.build.Cleanup()
+	}
+
+	results := runTraditionalCases(ctx, request, build, checkerPlan)
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }
 
-func runTraditionalCases(ctx context.Context, request Request, build *compiler.FileBuild) []judge.CaseResult {
+type checkerPlan struct {
+	config checker.Config
+	// executable is set for testlib checkers.
+	executable string
+	build      *compiler.FileBuild
+}
+
+// prepareChecker resolves the job's checker config, compiling the testlib
+// checker binary once per job when configured.
+func prepareChecker(ctx context.Context, request Request) (*checkerPlan, error) {
+	job := request.Job
+	cfg := checker.Config{Kind: checker.KindDefault}
+	if job.Config.Checker != nil {
+		switch job.Config.Checker.Kind {
+		case "", judge.CheckerDefault:
+			cfg.Kind = checker.KindDefault
+		case judge.CheckerToken:
+			cfg.Kind = checker.KindToken
+		case judge.CheckerTestlib:
+			cfg.Kind = checker.KindTestlib
+		default:
+			return nil, errors.New("invalid checker kind")
+		}
+	}
+	plan := &checkerPlan{config: cfg}
+	if cfg.Kind != checker.KindTestlib {
+		return plan, nil
+	}
+	if job.Config.Checker == nil || job.Config.Checker.Source == nil {
+		return nil, errors.New("testlib checker requires a source file")
+	}
+	entry, err := request.Files.Entry(job.Config.Checker.Source.FileID, judge.FileChecker)
+	if err != nil {
+		return nil, errors.New("checker file is missing")
+	}
+	build, outcome := compileTestlibProgram(ctx, request, request.Files, entry, request.WorkRoot, "checker")
+	if build == nil {
+		if outcome.Failure == compiler.FailureCompileError {
+			return nil, fmt.Errorf("checker compilation failed: %s", outcome.Message)
+		}
+		return nil, errors.New("checker preparation failed")
+	}
+	plan.build = build
+	plan.executable = build.Executable
+	return plan, nil
+}
+
+func runTraditionalCases(ctx context.Context, request Request, build *compiler.FileBuild, plan *checkerPlan) []judge.CaseResult {
 	job := request.Job
 	results := make([]judge.CaseResult, len(job.Tests))
 	processed := make([]bool, len(job.Tests))
@@ -67,7 +127,7 @@ func runTraditionalCases(ctx context.Context, request Request, build *compiler.F
 		go func() {
 			defer workerGroup.Done()
 			for index := range ready {
-				deliveries <- delivery{index: index, result: runTraditionalCase(groupCtx, request, index, build)}
+				deliveries <- delivery{index: index, result: runTraditionalCase(groupCtx, request, index, build, plan)}
 			}
 		}()
 	}
@@ -80,31 +140,17 @@ func runTraditionalCases(ctx context.Context, request Request, build *compiler.F
 schedule:
 	for complete < len(job.Tests) {
 		for i := range job.Tests {
-			if processed[i] || queued[i] {
+			if processed[i] || queued[i] || active >= workers {
 				continue
 			}
-			dependenciesComplete, accepted := dependencyState(job, results, i)
-			if !dependenciesComplete {
-				continue
-			}
-			if !accepted {
-				results[i] = caseResult(job, i, job.Tests[i], judge.VerdictSkippedDependency, 0)
-				results[i].Message = "dependency was not accepted"
-				processed[i], complete = true, complete+1
-				continue
-			}
-			if active < workers {
-				queued[i], active = true, active+1
-				ready <- i
-			}
+			queued[i], active = true, active+1
+			ready <- i
 		}
 		if active == 0 {
-			// Every remaining case must wait on a cycle; protocol validation
-			// forbids cycles, so this is a defensive terminal state.
 			for i := range job.Tests {
 				if !processed[i] {
 					results[i] = caseResult(job, i, job.Tests[i], judge.VerdictSystemError, 0)
-					results[i].Message = "case dependency could not be scheduled"
+					results[i].Message = "case could not be scheduled"
 				}
 			}
 			break
@@ -133,26 +179,22 @@ schedule:
 	return results
 }
 
-func compileSubmission(ctx context.Context, request Request, definition compiler.Language) (*compiler.FileBuild, compiler.FileResult) {
-	return compileObject(ctx, request, request.Job.Source, request.Job.Language, definition, "objects")
+// compileUnit compiles an assembled unit through the shared cache.
+func compileAssembled(ctx context.Context, request Request, language string, definition compiler.Language, unit *compileUnit, workspace string) (*compiler.FileBuild, compiler.FileResult) {
+	return compileFromPath(ctx, request, language, definition, unit.Path, unit.SHA, unit.IncludeFiles, unit.CacheKey, workspace)
 }
 
-func compileObject(ctx context.Context, request Request, ref judge.ObjectRef, language string, definition compiler.Language, name string) (*compiler.FileBuild, compiler.FileResult) {
-	dir := filepath.Join(request.WorkRoot, name)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+// compileFromPath compiles through the shared cache; workspaceName is joined
+// under the job work root so it can never escape into the process CWD.
+func compileFromPath(ctx context.Context, request Request, language string, definition compiler.Language, sourcePath, sourceSHA string, includes map[string]string, cacheKey, workspaceName string) (*compiler.FileBuild, compiler.FileResult) {
+	workspace := filepath.Join(request.WorkRoot, workspaceName)
+	if err := os.MkdirAll(workspace, 0700); err != nil {
 		return nil, compiler.FileResult{Failure: compiler.FailureSandbox, Message: "create object workspace failed"}
 	}
-	extension := definition.Extension
-	if extension == "" {
-		extension = ".txt"
-	}
-	source := filepath.Join(dir, "submission"+extension)
-	if err := loadObject(request, ref, source); err != nil {
-		return nil, objectFailureResult(err)
-	}
 	result := request.Compiler.Compile(ctx, compiler.FileRequest{
-		Language: language, Definition: definition, SourcePath: source,
-		SourceSHA: ref.SHA256, WorkDir: request.WorkRoot, Limits: request.Job.Limits,
+		Language: language, Definition: definition, SourcePath: sourcePath,
+		SourceSHA: sourceSHA, IncludeFiles: includes, CacheKey: cacheKey,
+		WorkDir: request.WorkRoot, Limits: request.Job.Limits,
 	})
 	if result.Failure != compiler.FailureNone {
 		return nil, result
@@ -160,18 +202,7 @@ func compileObject(ctx context.Context, request Request, ref judge.ObjectRef, la
 	return result.Build, result
 }
 
-func objectFailureResult(err error) compiler.FileResult {
-	switch {
-	case errors.Is(err, object.ErrPath):
-		return compiler.FileResult{Failure: compiler.FailureSandbox, Message: "unsafe object reference"}
-	case errors.Is(err, object.ErrChecksum):
-		return compiler.FileResult{Failure: compiler.FailureSandbox, Message: "object checksum mismatch"}
-	default:
-		return compiler.FileResult{Failure: compiler.FailureSandbox, Message: "object transfer failed"}
-	}
-}
-
-func runTraditionalCase(ctx context.Context, request Request, index int, build *compiler.FileBuild) judge.CaseResult {
+func runTraditionalCase(ctx context.Context, request Request, index int, build *compiler.FileBuild, plan *checkerPlan) judge.CaseResult {
 	job := request.Job
 	test := job.Tests[index]
 	base := caseResult(job, index, test, judge.VerdictRuntimeError, 0)
@@ -189,19 +220,20 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	defer os.RemoveAll(privateDir)
 
 	input := filepath.Join(privateDir, "input")
-	expected := filepath.Join(privateDir, "expected")
+	answer := filepath.Join(privateDir, "answer")
+	// The contestant output lives beside input/answer so a single read-only
+	// mount exposes all three files to a testlib checker.
+	actual := filepath.Join(privateDir, "actual")
 	runDir := filepath.Join(caseDir, "run")
-	if err := os.MkdirAll(runDir, 0700); err != nil {
+	if err := os.MkdirAll(runDir, 0755); err != nil {
 		base.Verdict, base.Message = judge.VerdictSystemError, "create run workspace failed"
 		return base
 	}
-	actual := filepath.Join(runDir, "actual")
-	stderrPath := filepath.Join(runDir, "stderr")
-	if err := loadObject(request, *test.Input, input); err != nil {
-		return objectCaseFailure(base, err)
+	if err := stageCaseFile(ctx, request, test.Input, judge.FileInput, input, "input"); err != nil {
+		return fetchCaseFailure(base, err)
 	}
-	if err := loadObject(request, *test.ExpectedOutput, expected); err != nil {
-		return objectCaseFailure(base, err)
+	if err := stageCaseFile(ctx, request, test.Answer, judge.FileAnswer, answer, "answer"); err != nil {
+		return fetchCaseFailure(base, err)
 	}
 	program, args, err := stageProgram(build, caseDir)
 	if err != nil {
@@ -221,9 +253,11 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 			Wall: job.Limits.Wall(), CPU: job.Limits.CPU(), MemoryBytes: job.Limits.Memory(),
 			OutputBytes: job.Limits.Output(), Processes: job.Limits.ProcessCount(),
 		},
-		StdinPath: input, StdoutPath: actual, StderrPath: stderrPath, CPU: lease.CPU, HasCPU: true,
+		StdinPath: input, StdoutPath: actual, StderrPath: filepath.Join(runDir, "stderr"),
+		CPU: lease.CPU, HasCPU: true,
 		Mounts: []sandbox.Mount{{Host: filepath.Join(caseDir, "program"), Container: filepath.Join(caseDir, "program"), ReadOnly: true}},
 	}
+	stderrPath := filepath.Join(runDir, "stderr")
 	result := request.Runner.Run(ctx, command)
 	base.TimeMS = milliseconds(result.Elapsed)
 	base.MemoryKB = result.MaxMemoryKB
@@ -244,16 +278,9 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 		return finish()
 	}
 
-	cfg, err := checkerConfig(job, test)
-	if err != nil {
-		base.Verdict, base.Message = judge.VerdictSystemError, "invalid checker configuration"
-		return finish()
-	}
-	outcome := (checker.Evaluator{
-		Config: cfg, Runner: request.Runner, Loader: request.Loader, Transfer: job.Transfer,
-	}).Check(ctx, checker.FileRequest{
-		InputPath: input, ExpectedPath: expected, ActualPath: actual, WorkDir: caseDir, Limits: job.Limits,
-		PrivateDir: privateDir,
+	outcome := (checker.Evaluator{Config: plan.config, Runner: request.Runner}).Check(ctx, checker.FileRequest{
+		InputPath: input, AnswerPath: answer, ActualPath: actual, WorkDir: caseDir,
+		PrivateDir: privateDir, ExecutablePath: plan.executable, Limits: job.Limits,
 	})
 	if outcome.Fatal {
 		base.Verdict, base.Message = judge.VerdictSystemError, outcome.Message
@@ -270,16 +297,55 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	return finish()
 }
 
+// stageCaseFile materializes an optional test file; missing references mean
+// an empty file, matching "缺省即空输入/空答案".
+func stageCaseFile(ctx context.Context, request Request, fileID, kind, destination, name string) error {
+	if fileID == "" {
+		return os.WriteFile(destination, nil, 0644)
+	}
+	path, err := request.Files.Path(ctx, fileID, kind, name)
+	if err != nil {
+		return err
+	}
+	return copyFileSimple(path, destination)
+}
+
+func fetchCaseFailure(base judge.CaseResult, err error) judge.CaseResult {
+	base.Verdict = judge.VerdictSystemError
+	switch {
+	case errors.Is(err, errChecksum):
+		base.Message = "object checksum mismatch"
+	case errors.Is(err, errSize):
+		base.Message = "object size mismatch"
+	case errors.Is(err, errPath):
+		base.Message = "unsafe object reference"
+	default:
+		base.Message = "object transfer failed"
+	}
+	return base
+}
+
+func fetchFailure(err error) string {
+	switch {
+	case errors.Is(err, errChecksum):
+		return "object checksum mismatch"
+	case errors.Is(err, errSize):
+		return "object size mismatch"
+	case errors.Is(err, errPath):
+		return "unsafe object reference"
+	default:
+		return "object transfer failed"
+	}
+}
+
 func stageProgram(build *compiler.FileBuild, caseDir string) (string, []string, error) {
 	programDir := filepath.Join(caseDir, "program")
-	// The staged tree can sit inside a sandbox-mounted workspace, where every
-	// path component must stay traversable by the unprivileged sandbox uid.
 	if err := os.MkdirAll(programDir, 0755); err != nil {
 		return "", nil, err
 	}
 	if build.Executable != "" {
 		destination := filepath.Join(programDir, "program")
-		if err := copyFile(build.Executable, destination, 0755); err != nil {
+		if err := copyBinary(build.Executable, destination); err != nil {
 			return "", nil, err
 		}
 		return destination, nil, nil
@@ -292,7 +358,7 @@ func stageProgram(build *compiler.FileBuild, caseDir string) (string, []string, 
 	source := filepath.Join(programDir, "submission")
 	for i, arg := range build.Run[1:] {
 		if arg == build.SourcePath {
-			if err := copyFile(build.SourcePath, source, 0644); err != nil {
+			if err := copyFileSimple(build.SourcePath, source); err != nil {
 				return "", nil, err
 			}
 			arg = source
@@ -306,11 +372,7 @@ func leaseCPU(ctx context.Context, request Request) (*scheduler.Lease, error) {
 	if request.Allocator == nil {
 		return nil, errors.New("cpu allocator is not configured")
 	}
-	lease, err := request.Allocator.Lease(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return lease, nil
+	return request.Allocator.Lease(ctx)
 }
 
 func classifyExecution(result sandbox.Result, stderrPath string) (judge.Verdict, string) {
@@ -334,39 +396,21 @@ func classifyExecution(result sandbox.Result, stderrPath string) (judge.Verdict,
 	}
 }
 
-func objectCaseFailure(base judge.CaseResult, err error) judge.CaseResult {
-	if errors.Is(err, object.ErrPath) {
-		base.Verdict, base.Message = judge.VerdictSystemError, "unsafe object reference"
-		return base
+func compileTerminal(job judge.Job, outcome compiler.FileResult, start time.Time) judge.JobResult {
+	verdict := judge.VerdictCompileError
+	if outcome.Failure != compiler.FailureCompileError && outcome.Failure != compiler.FailureTimeLimit &&
+		outcome.Failure != compiler.FailureOutputLimit && outcome.Failure != compiler.FailureMemoryLimit {
+		verdict = judge.VerdictSystemError
 	}
-	if errors.Is(err, object.ErrChecksum) {
-		base.Verdict, base.Message = judge.VerdictSystemError, "object checksum mismatch"
-		return base
+	cases := allCases(job, verdict, "compilation failed")
+	if len(outcome.Message) <= 4096 {
+		cases[0].Message = outcome.Message
 	}
-	base.Verdict, base.Message = judge.VerdictSystemError, "object transfer failed"
-	return base
-}
-
-func dependencyFailed(job judge.Job, results []judge.CaseResult, index int) bool {
-	complete, accepted := dependencyState(job, results, index)
-	return complete && !accepted
-}
-
-func dependencyState(job judge.Job, results []judge.CaseResult, index int) (bool, bool) {
-	complete, accepted := true, true
-	for _, dependency := range job.Tests[index].DependsOn {
-		for i, prior := range job.Tests {
-			if prior.CaseID != dependency {
-				continue
-			}
-			if results[i].Verdict == judge.Verdict("") {
-				complete = false
-			} else if results[i].Verdict != judge.VerdictAccepted {
-				accepted = false
-			}
-		}
+	result := terminalResult(job, verdict, cases, start, time.Now())
+	if verdict == judge.VerdictCompileError {
+		result.CompileError = outcome.Message
 	}
-	return complete, accepted
+	return result
 }
 
 func markRemainingAfterFatal(job judge.Job, results []judge.CaseResult, failed int) {
@@ -415,4 +459,19 @@ func fileSize(path string) int64 {
 		return 0
 	}
 	return info.Size()
+}
+
+func copyBinary(source, destination string) error {
+	if err := copyFileSimple(source, destination); err != nil {
+		return err
+	}
+	return os.Chmod(destination, 0755)
+}
+
+func mustMarshal(value any) []byte {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return []byte("{}")
+	}
+	return data
 }

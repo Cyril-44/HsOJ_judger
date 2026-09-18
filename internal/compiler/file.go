@@ -41,6 +41,12 @@ type FileRequest struct {
 	Entrypoint string
 	WorkDir    string
 	Limits     judge.Limits
+	// IncludeFiles are copied next to the staged source so quoted includes
+	// resolve (v3 config.headers). They never execute.
+	IncludeFiles map[string]string
+	// CacheKey overrides the cache identity. Set it when the compiled unit is
+	// more than the source file itself (headers, wrap, harness linking).
+	CacheKey string
 }
 
 type FileBuild struct {
@@ -105,6 +111,16 @@ func (s FileService) Compile(ctx context.Context, request FileRequest) FileResul
 	if err != nil {
 		_ = build.Cleanup()
 		return FileResult{Failure: FailureSandbox, Message: "stage source failed"}
+	}
+	for name, path := range request.IncludeFiles {
+		if !safeIncludeName(name) {
+			_ = build.Cleanup()
+			return FileResult{Failure: FailureConfiguration, Message: "invalid include file name"}
+		}
+		if _, err := copyIntoWorkspace(path, workspace, name); err != nil {
+			_ = build.Cleanup()
+			return FileResult{Failure: FailureSandbox, Message: "stage include files failed"}
+		}
 	}
 	build.SourcePath = source
 	if def.Interpreted || len(def.Compile) == 0 {
@@ -204,10 +220,11 @@ func (s FileService) language(name string) (Language, bool) {
 }
 
 func (s FileService) lookupCache(request FileRequest, def Language) (string, string, bool, error) {
-	if s.CacheRoot == "" || request.SourceSHA == "" || def.Interpreted {
+	cacheKey := request.cacheKey()
+	if s.CacheRoot == "" || cacheKey == "" || def.Interpreted {
 		return "", "", false, nil
 	}
-	if err := validateDigest(request.SourceSHA); err != nil {
+	if err := validateDigest(cacheKey); err != nil {
 		return "", "", false, err
 	}
 	toolchain := s.ToolchainTag
@@ -229,7 +246,7 @@ func (s FileService) lookupCache(request FileRequest, def Language) (string, str
 	if err != nil {
 		return "", "", false, err
 	}
-	sum := sha256.Sum256([]byte("hs-oj-compiler-v2\x00" + request.Language + "\x00" + request.SourceSHA + "\x00" + fingerprint))
+	sum := sha256.Sum256([]byte("hs-oj-compiler-v3\x00" + request.Language + "\x00" + cacheKey + "\x00" + fingerprint))
 	cachePath := filepath.Join(s.CacheRoot, hex.EncodeToString(sum[:]), "executable")
 	checksumPath := cachePath + ".sha256"
 	info, err := os.Lstat(cachePath)
@@ -481,4 +498,22 @@ func maxInt64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+// cacheKey returns the cache identity: the explicit key when the compiled
+// unit extends beyond the source file, otherwise the source digest.
+func (r FileRequest) cacheKey() string {
+	if r.CacheKey != "" {
+		return r.CacheKey
+	}
+	return r.SourceSHA
+}
+
+// safeIncludeName keeps staged include files to plain header names so they can
+// neither escape the compile workspace nor shadow other staged files.
+func safeIncludeName(name string) bool {
+	if name == "" || len(name) > 128 || strings.ContainsAny(name, "/\\\x00") {
+		return false
+	}
+	return name != "." && name != ".." && !strings.HasPrefix(name, ".")
 }

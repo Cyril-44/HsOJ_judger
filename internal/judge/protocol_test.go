@@ -2,137 +2,166 @@ package judge
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestValidateOutputOnlyRejectsInput(t *testing.T) {
-	job := validJob(ProblemOutputOnly)
-	job.Tests[0].Input = &job.Source
-	if err := job.Validate(); err == nil {
-		t.Fatal("output-only input was accepted")
-	}
+func uuid(n string) string {
+	return (n + "-0000-4000-8000-000000000000")[:36]
 }
 
-func TestValidateAcceptsV2TraditionalAndOutputOnly(t *testing.T) {
-	if err := validJob(ProblemTraditional).Validate(); err != nil {
-		t.Fatalf("traditional: %v", err)
-	}
-	if err := validJob(ProblemOutputOnly).Validate(); err != nil {
-		t.Fatalf("output-only: %v", err)
-	}
-	if err := validCommunicationJob().Validate(); err != nil {
-		t.Fatalf("communication: %v", err)
-	}
+func storage() StorageSpec {
+	return StorageSpec{Kind: StorageMinio, Endpoint: "objects.test:9000", Bucket: "hs-oj"}
 }
 
-func TestValidateCommunicationRequiresTwoParticipants(t *testing.T) {
-	job := validCommunicationJob()
-	job.ExecutorConfig = []byte(`{"participants":1,"roles":[{"role":"a","language":"python","source":{"transfer_kind":"temp_file","path":"a.py","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size_bytes":0}}]}`)
-	if err := job.Validate(); err == nil {
-		t.Fatal("one participant was accepted")
-	}
-}
-
-func TestResolveTempObjectRejectsTraversal(t *testing.T) {
-	job := validJob(ProblemTraditional)
-	job.Source.Path = "../escape.txt"
-	if _, err := job.ResolveTempObject(job.Source); err == nil {
-		t.Fatal("parent traversal was accepted")
-	}
-	job.Source.Path = "/etc/passwd"
-	if _, err := job.ResolveTempObject(job.Source); err == nil {
-		t.Fatal("absolute path was accepted")
-	}
-	job.Source.Path = "a//b.txt"
-	if _, err := job.ResolveTempObject(job.Source); err == nil {
-		t.Fatal("repeated separator was accepted")
-	}
-}
-
-func TestResolveTempObjectRejectsSymlink(t *testing.T) {
-	root := filepath.Join(os.TempDir(), "problem", "symlink-submission", "1")
-	if err := os.MkdirAll(root, 0700); err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(filepath.Join(os.TempDir(), "problem", "symlink-submission"))
-	escape := t.TempDir()
-	target := filepath.Join(escape, "secret")
-	if err := os.WriteFile(target, []byte("secret"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(target, filepath.Join(root, "source.txt")); err != nil {
-		t.Fatal(err)
-	}
-	job := validJob(ProblemTraditional)
-	job.SubmissionID = "symlink-submission"
-	job.Transfer.RootPath = root
-	job.Source.Path = "source.txt"
-	if _, err := job.ResolveTempObject(job.Source); err == nil {
-		t.Fatal("symlink was accepted")
-	}
-}
-
-func TestValidateRejectsMismatchedTempRoot(t *testing.T) {
-	job := validJob(ProblemTraditional)
-	job.Transfer.RootPath = "/tmp/problem/other/1"
-	if err := job.Validate(); err == nil {
-		t.Fatal("mismatched temp root was accepted")
-	}
-}
-
-func TestResultValidateChecksOrderAndTotals(t *testing.T) {
-	result := JobResult{JobID: "j", RunID: "r", Attempt: 1, Verdict: VerdictAccepted, CaseCount: 2, StartedAt: time.Unix(1, 0), FinishedAt: time.Unix(2, 0), TotalTimeMS: 30, PeakMemoryKB: 20,
-		CaseResults: []CaseResult{
-			{JobID: "j", RunID: "r", CaseID: "a", CaseNo: 1, Verdict: VerdictAccepted, Score: 100, TimeMS: 10, MemoryKB: 20},
-			{JobID: "j", RunID: "r", CaseID: "b", CaseNo: 2, Verdict: VerdictWrongAnswer, TimeMS: 20, MemoryKB: 10},
-		}}
-	if err := result.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	result.CaseResults[1].CaseNo = 3
-	if err := result.Validate(); err == nil {
-		t.Fatal("case order was not validated")
-	}
+func entry(id, kind string) FileEntry {
+	return FileEntry{ID: uuid(id), Kind: kind, ObjectKey: "testdata/" + id,
+		SHA256: "0000000000000000000000000000000000000000000000000000000000000000", Bytes: 10}
 }
 
 func validJob(problemType string) Job {
-	ref := ObjectRef{
-		TransferKind: ObjectTempFile, Path: "source.txt",
-		SHA256: "0000000000000000000000000000000000000000000000000000000000000000",
-	}
+	input := entry("aaaa1111", FileInput)
+	answer := entry("bbbb2222", FileAnswer)
+	source := entry("cccc3333", FileSource)
 	job := Job{
-		JobID: "job", SubmissionID: "s", RevisionNo: 1, RunID: "run", Attempt: 1,
-		ProblemID: "p", ProblemType: problemType, Language: "python", Source: ref,
-		Transfer: TransferSpec{Kind: TransferTempDirectory, RootPath: "/tmp/problem/s/1"},
+		JobID: "job", SubmissionID: "s", RunID: "run", Attempt: 1,
+		ProblemID: "p", ProblemType: problemType, Language: "python",
+		Storage: storage(), Files: []FileEntry{source, input, answer},
+		Sources: []SourceSpec{{Role: RoleMain, FileID: source.ID}},
+		Tests:   []TestCase{{CaseID: "case", Input: input.ID, Answer: answer.ID}},
 	}
-	if problemType == ProblemOutputOnly {
-		job.Language = ""
-		job.Tests = []TestCase{{CaseID: "case", ExpectedOutput: &ref}}
-	} else {
-		job.Tests = []TestCase{{CaseID: "case", Input: &ref, ExpectedOutput: &ref}}
+	switch problemType {
+	case ProblemInteractive:
+		interactor := entry("dddd4444", FileInteractor)
+		job.Files = append(job.Files, interactor)
+		job.Config.Interactor = &FileRef{FileID: interactor.ID}
+	case ProblemCommunication:
+		interactor := entry("dddd4444", FileInteractor)
+		partner := entry("eeee5555", FileSource)
+		job.Files = append(job.Files, interactor, partner)
+		job.Sources = append(job.Sources, SourceSpec{Role: RolePartner, FileID: partner.ID})
+		job.Config.Interactor = &FileRef{FileID: interactor.ID}
+		job.Config.Communication = &CommunicationConfig{Mode: CommunicationDualSource}
 	}
 	return job
 }
 
-func validCommunicationJob() Job {
+func TestValidateAcceptsAllProblemTypes(t *testing.T) {
+	for _, problemType := range []string{ProblemTraditional, ProblemInteractive, ProblemCommunication, ProblemOutputOnly} {
+		job := validJob(problemType)
+		if problemType == ProblemOutputOnly {
+			job.Language = ""
+		}
+		if err := job.Validate(); err != nil {
+			t.Fatalf("%s: %v", problemType, err)
+		}
+	}
+}
+
+func TestValidateRejectsWrongKindReference(t *testing.T) {
+	job := validJob(ProblemTraditional)
+	job.Files[1].Kind = FileAnswer // input slot now points at an answer file
+	if err := job.Validate(); err == nil {
+		t.Fatal("kind mismatch was not rejected")
+	}
+}
+
+func TestValidateRejectsUnknownReference(t *testing.T) {
+	job := validJob(ProblemTraditional)
+	job.Tests[0].Input = uuid("ffff6666")
+	if err := job.Validate(); err == nil {
+		t.Fatal("unknown file reference was not rejected")
+	}
+}
+
+func TestValidateRejectsDuplicateFileID(t *testing.T) {
+	job := validJob(ProblemTraditional)
+	job.Files = append(job.Files, job.Files[0])
+	if err := job.Validate(); err == nil {
+		t.Fatal("duplicate file id was not rejected")
+	}
+}
+
+func TestValidateCommunicationModeRules(t *testing.T) {
 	job := validJob(ProblemCommunication)
-	config := CommunicationConfig{
-		Participants: 2, Turns: 1, Transport: "pipes", Handshake: "hello", HandshakeTimeoutMs: 1000,
-		Roles: []ParticipantSpec{
-			{Role: "a", Language: "python", Source: ObjectRef{TransferKind: ObjectTempFile, Path: "a.py", SHA256: zeroSHA}},
-			{Role: "b", Language: "python", Source: ObjectRef{TransferKind: ObjectTempFile, Path: "b.py", SHA256: zeroSHA}},
-		},
+	job.Config.Communication.Mode = CommunicationSingleSource
+	if err := job.Validate(); err == nil {
+		t.Fatal("single_source without harness was not rejected")
 	}
-	data, _ := json.Marshal(config)
-	job.ExecutorConfig = data
-	return job
+	harness := entry("abab7777", FileHarness)
+	job.Files = append(job.Files, harness)
+	job.Config.Communication.Harness = &FileRef{FileID: harness.ID}
+	// still two sources: single_source requires exactly one
+	if err := job.Validate(); err == nil {
+		t.Fatal("single_source with two sources was not rejected")
+	}
+	job.Sources = job.Sources[:1]
+	if err := job.Validate(); err != nil {
+		t.Fatalf("valid single_source job: %v", err)
+	}
 }
 
-const zeroSHA = "0000000000000000000000000000000000000000000000000000000000000000"
+func TestValidateRejectsBadStorage(t *testing.T) {
+	job := validJob(ProblemTraditional)
+	job.Storage.Kind = "local_disk"
+	if err := job.Validate(); err == nil {
+		t.Fatal("unsupported storage kind was not rejected")
+	}
+	job = validJob(ProblemTraditional)
+	job.Storage.Endpoint = "not a host"
+	if err := job.Validate(); err == nil {
+		t.Fatal("malformed endpoint was not rejected")
+	}
+}
+
+func TestValidateCheckerRules(t *testing.T) {
+	job := validJob(ProblemTraditional)
+	job.Config.Checker = &CheckerConfig{Kind: CheckerTestlib}
+	if err := job.Validate(); err == nil {
+		t.Fatal("testlib checker without source was not rejected")
+	}
+	checker := entry("cccc8888", FileChecker)
+	job.Files = append(job.Files, checker)
+	job.Config.Checker.Source = &FileRef{FileID: checker.ID}
+	if err := job.Validate(); err != nil {
+		t.Fatalf("valid testlib checker: %v", err)
+	}
+	job.Config.Checker = &CheckerConfig{Kind: CheckerDefault, Source: &FileRef{FileID: checker.ID}}
+	if err := job.Validate(); err == nil {
+		t.Fatal("built-in checker with source was not rejected")
+	}
+}
+
+func TestValidateHeadersAndWrap(t *testing.T) {
+	job := validJob(ProblemTraditional)
+	header := entry("cccc9999", FileHeader)
+	wrap := entry("ccccaaaa", FileWrap)
+	job.Files = append(job.Files, header, wrap)
+	job.Config.Headers = []HeaderSpec{{Name: "helper.h", FileID: header.ID}}
+	job.Config.Wrap = &WrapConfig{Append: wrap.ID}
+	if err := job.Validate(); err != nil {
+		t.Fatalf("valid headers+wrap: %v", err)
+	}
+	job.Config.Headers = []HeaderSpec{{Name: "../escape.h", FileID: header.ID}}
+	if err := job.Validate(); err == nil {
+		t.Fatal("unsafe header name was not rejected")
+	}
+	job.Config.Headers = nil
+	job.Config.Wrap = &WrapConfig{}
+	if err := job.Validate(); err == nil {
+		t.Fatal("empty wrap was not rejected")
+	}
+}
+
+func TestDecodeRejectsUnknownFields(t *testing.T) {
+	job := validJob(ProblemTraditional)
+	data, _ := json.Marshal(job)
+	data = append(data[:len(data)-1], []byte(`,"transfer":{"kind":"minio"}}`)...)
+	if _, err := Decode(data); err == nil {
+		t.Fatal("v2-style transfer field was not rejected")
+	}
+}
 
 func TestCaseResultArtifactLimits(t *testing.T) {
 	result := JobResult{JobID: "j", RunID: "r", Attempt: 1, Verdict: VerdictAccepted, CaseCount: 1,
@@ -151,5 +180,20 @@ func TestCaseResultArtifactLimits(t *testing.T) {
 	result.CaseResults[0].Feed += "y"
 	if err := result.Validate(); err == nil {
 		t.Fatal("oversized feed artifact was not rejected")
+	}
+}
+
+func TestResultValidateChecksOrderAndTotals(t *testing.T) {
+	result := JobResult{JobID: "j", RunID: "r", Attempt: 1, Verdict: VerdictAccepted, CaseCount: 2, StartedAt: time.Unix(1, 0), FinishedAt: time.Unix(2, 0), TotalTimeMS: 30, PeakMemoryKB: 20,
+		CaseResults: []CaseResult{
+			{JobID: "j", RunID: "r", CaseID: "a", CaseNo: 1, Verdict: VerdictAccepted, Score: 100, TimeMS: 10, MemoryKB: 20},
+			{JobID: "j", RunID: "r", CaseID: "b", CaseNo: 2, Verdict: VerdictWrongAnswer, TimeMS: 20, MemoryKB: 10},
+		}}
+	if err := result.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	result.CaseResults[1].CaseNo = 3
+	if err := result.Validate(); err == nil {
+		t.Fatal("case order was not validated")
 	}
 }

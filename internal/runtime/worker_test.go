@@ -61,7 +61,7 @@ func TestMalformedMessageIsNotAckedWithoutDeadLetter(t *testing.T) {
 
 func TestSemanticValidationProducesSystemError(t *testing.T) {
 	job := outputOnlyJob()
-	job.Tests[0].Input = &job.Source
+	job.Tests[0].Input = job.Sources[0].FileID
 	message := jobMessage(t, job)
 	consumer := &fakeConsumer{}
 	publisher := &fakePublisher{}
@@ -95,7 +95,7 @@ func TestInvalidIdentityUsesDeadLetter(t *testing.T) {
 
 func TestDuplicateCaseIdentityUsesDeadLetter(t *testing.T) {
 	job := outputOnlyJob()
-	job.Tests = append(job.Tests, judge.TestCase{CaseID: "case", ExpectedOutput: &job.Source})
+	job.Tests = append(job.Tests, judge.TestCase{CaseID: "case", Answer: job.Files[1].ID})
 	message := jobMessage(t, job)
 	consumer := &fakeConsumer{}
 	deadLetter := &fakeDeadLetter{}
@@ -218,17 +218,21 @@ func (p *fakeDeadLetter) PublishDeadLetter(_ context.Context, _ string, message 
 }
 
 func outputOnlyJob() judge.Job {
-	ref := judge.ObjectRef{
-		TransferKind: judge.ObjectTempFile, Path: "answer.txt",
-		SHA256: "0000000000000000000000000000000000000000000000000000000000000000",
-	}
+	source := judge.FileEntry{ID: "11111111-0000-4000-8000-000000000001", Kind: judge.FileSource,
+		ObjectKey: "userdata/1", SHA256: zeroSHA, Bytes: 6}
+	answer := judge.FileEntry{ID: "22222222-0000-4000-8000-000000000002", Kind: judge.FileAnswer,
+		ObjectKey: "testdata/2", SHA256: zeroSHA, Bytes: 6}
 	return judge.Job{
-		JobID: "job", RunID: "run", Attempt: 1, SubmissionID: "submission", RevisionNo: 1,
-		ProblemID: "problem", ProblemType: judge.ProblemOutputOnly, Source: ref,
-		Transfer: judge.TransferSpec{Kind: judge.TransferTempDirectory, RootPath: "/tmp/problem/submission/1"},
-		Tests:    []judge.TestCase{{CaseID: "case", ExpectedOutput: &ref}},
+		JobID: "job", RunID: "run", Attempt: 1, SubmissionID: "submission",
+		ProblemID: "problem", ProblemType: judge.ProblemOutputOnly,
+		Storage: judge.StorageSpec{Kind: judge.StorageMinio, Endpoint: "objects.test:9000", Bucket: "hs-oj"},
+		Files:   []judge.FileEntry{source, answer},
+		Sources: []judge.SourceSpec{{Role: judge.RoleMain, FileID: source.ID}},
+		Tests:   []judge.TestCase{{CaseID: "case", Answer: answer.ID}},
 	}
 }
+
+const zeroSHA = "0000000000000000000000000000000000000000000000000000000000000000"
 
 func jobMessage(t *testing.T, job judge.Job) stream.Message {
 	t.Helper()
@@ -236,7 +240,7 @@ func jobMessage(t *testing.T, job judge.Job) stream.Message {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := json.Marshal(stream.ResultEnvelope{SchemaVersion: 2, MessageType: judge.MessageTypeJob, Payload: payload})
+	body, err := json.Marshal(stream.ResultEnvelope{SchemaVersion: 3, MessageType: judge.MessageTypeJob, Payload: payload})
 	if err != nil {
 		t.Fatal(err)
 	}

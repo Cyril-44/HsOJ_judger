@@ -111,43 +111,11 @@ func clampScore(score int) int {
 	return score
 }
 
-func executionOrder(tests []judge.TestCase) []int {
-	state := make([]uint8, len(tests))
-	index := make(map[string]int, len(tests))
-	for i, test := range tests {
-		index[test.CaseID] = i
-	}
-	order := make([]int, 0, len(tests))
-	var visit func(int)
-	visit = func(i int) {
-		if state[i] != 0 {
-			return
-		}
-		state[i] = 1
-		for _, dependency := range tests[i].DependsOn {
-			visit(index[dependency])
-		}
-		state[i] = 2
-		order = append(order, i)
-	}
-	for i := range tests {
-		visit(i)
-	}
-	return order
-}
-
-func loadObject(request Request, ref judge.ObjectRef, destination string) error {
-	if err := request.Loader.Load(request.Context, request.Job.Transfer, ref, destination); err != nil {
-		if errors.Is(err, object.ErrPath) {
-			return object.ErrPath
-		}
-		if errors.Is(err, object.ErrChecksum) || errors.Is(err, object.ErrSize) {
-			return object.ErrChecksum
-		}
-		return errFatalObject
-	}
-	return nil
-}
+var (
+	errChecksum = object.ErrChecksum
+	errSize     = object.ErrSize
+	errPath     = object.ErrPath
+)
 
 func copyFile(source, destination string, mode os.FileMode) error {
 	in, err := os.Open(source)
@@ -283,4 +251,27 @@ func noteArtifactTruncation(message, artifact string) string {
 
 func sanitizeMessage(value string) string {
 	return strings.TrimSpace(absolutePathPattern.ReplaceAllString(value, "[path]"))
+}
+
+// teeWriter fans a process stream out to a pipe and a capture file; it is how
+// case artifacts (output/feed) are recorded without breaking process wiring.
+type teeWriter struct {
+	pipe    *os.File
+	capture *os.File
+}
+
+func (w *teeWriter) Write(p []byte) (int, error) {
+	pipeN, pipeErr := w.pipe.Write(p)
+	captureN, captureErr := w.capture.Write(p)
+	if pipeErr != nil {
+		return pipeN, pipeErr
+	}
+	if captureErr != nil {
+		return captureN, captureErr
+	}
+	return len(p), nil
+}
+
+func (w *teeWriter) Close() error {
+	return w.pipe.Close()
 }

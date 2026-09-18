@@ -24,6 +24,8 @@ type JudgeService struct {
 	Allocator     *scheduler.CPUAllocator
 	WorkRoot      string
 	MaxConcurrent int
+	TestlibDir    string
+	TestlibSHA    string
 }
 
 func (s JudgeService) Judge(ctx context.Context, job judge.Job) (result judge.JobResult) {
@@ -95,10 +97,11 @@ func (s JudgeService) Judge(ctx context.Context, job judge.Job) (result judge.Jo
 		return result
 	}
 	defer os.RemoveAll(jobRoot)
+	store := executor.NewFileStore(job, s.Objects, jobRoot)
 	execResult := item.Execute(ctx, executor.Request{
-		Context: ctx, Job: job, WorkRoot: jobRoot, Loader: s.Objects, Compiler: s.Compiler,
+		Context: ctx, Job: job, WorkRoot: jobRoot, Loader: s.Objects, Files: store, Compiler: s.Compiler,
 		Runner: s.Runner, GroupRunner: s.GroupRunner, Allocator: s.Allocator,
-		MaxConcurrent: maxConcurrent,
+		MaxConcurrent: maxConcurrent, TestlibDir: s.TestlibDir, TestlibSHA: s.TestlibSHA,
 	})
 	if execResult.StartedAt.IsZero() {
 		execResult.StartedAt = start

@@ -1,6 +1,6 @@
-// Package checker evaluates output files. Exact comparison is the default;
-// future checker modes are represented by JSON configuration rather than a
-// closed union of Go types.
+// Package checker evaluates output files. Built-in comparison modes are exact
+// (default) and token; testlib checkers run as sandboxed binaries with the
+// testlib argument and exit-code conventions.
 package checker
 
 import (
@@ -8,39 +8,38 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
-	"github.com/cyril/HsOJ_judger/internal/object"
 	"github.com/cyril/HsOJ_judger/internal/sandbox"
 )
 
 const (
-	KindExact   = "exact"
+	KindDefault = "default"
 	KindToken   = "token"
-	KindCustom  = "custom"
-	ExitAccept  = 0
-	ExitWrong   = 1
-	ExitSpecial = 42
+	KindTestlib = "testlib"
+
+	// testlib exit statuses (testlib.h _ok/_wa/_pe/_fail family).
+	ExitOk   = 0
+	ExitWa   = 1
+	ExitPe   = 2
+	ExitFail = 3
 )
 
+// Config selects the evaluation mode. The zero value is the default comparer,
+// which ignores trailing whitespace on each line and trailing newlines.
 type Config struct {
-	Kind             string           `json:"kind,omitempty"`
-	Tokenizer        string           `json:"tokenizer,omitempty"`
-	Executable       *judge.ObjectRef `json:"executable,omitempty"`
-	Args             []string         `json:"args,omitempty"`
-	IgnoreTrailingWS bool             `json:"ignore_trailing_whitespace,omitempty"`
+	Kind string `json:"kind,omitempty"`
 }
 
-func Parse(raw json.RawMessage) (Config, error) {
-	cfg := Config{Kind: KindExact}
+func Parse(raw []byte) (Config, error) {
+	cfg := Config{Kind: KindDefault}
 	if len(raw) == 0 {
 		return cfg, nil
 	}
@@ -50,39 +49,32 @@ func Parse(raw json.RawMessage) (Config, error) {
 		return Config{}, fmt.Errorf("decode checker config: %w", err)
 	}
 	if dec.More() {
-		return Config{}, errors.New("trailing data in checker config")
-	}
-	if cfg.Kind == "" {
-		cfg.Kind = KindExact
+		return Config{}, fmt.Errorf("trailing data in checker config")
 	}
 	switch cfg.Kind {
-	case KindExact, KindToken:
-		if cfg.Executable != nil {
-			return Config{}, errors.New("built-in checker must not configure an executable")
-		}
-	case KindCustom:
-		if cfg.Executable == nil {
-			return Config{}, errors.New("custom checker executable is required")
-		}
+	case "", KindDefault, KindToken, KindTestlib:
+		return Config{Kind: kindOrDefault(cfg.Kind)}, nil
 	default:
 		return Config{}, fmt.Errorf("unsupported checker kind %q", cfg.Kind)
 	}
-	if cfg.Kind == KindToken && cfg.Tokenizer == "" {
-		cfg.Tokenizer = "whitespace"
+}
+
+func kindOrDefault(kind string) string {
+	if kind == "" {
+		return KindDefault
 	}
-	if cfg.Kind == KindToken && cfg.Tokenizer != "whitespace" {
-		return Config{}, fmt.Errorf("unsupported tokenizer %q", cfg.Tokenizer)
-	}
-	return cfg, nil
+	return kind
 }
 
 type FileRequest struct {
 	InputPath    string
-	ExpectedPath string
+	AnswerPath   string
 	ActualPath   string
 	WorkDir      string
 	PrivateDir   string
-	Limits       judge.Limits
+	// ExecutablePath is the compiled testlib checker (KindTestlib only).
+	ExecutablePath string
+	Limits         judge.Limits
 }
 
 type Outcome struct {
@@ -93,136 +85,84 @@ type Outcome struct {
 }
 
 type Evaluator struct {
-	Config   Config
-	Runner   sandbox.Runner
-	Loader   object.Registry
-	Transfer judge.TransferSpec
+	Config Config
+	Runner sandbox.Runner
 }
 
 func (e Evaluator) Check(ctx context.Context, request FileRequest) Outcome {
 	switch e.Config.Kind {
-	case "", KindExact:
-		return exactFiles(request, e.Config.IgnoreTrailingWS)
+	case "", KindDefault:
+		return defaultFiles(request)
 	case KindToken:
 		return tokenFiles(request)
-	case KindCustom:
-		return e.custom(ctx, request)
+	case KindTestlib:
+		return e.testlib(ctx, request)
 	default:
 		return Outcome{Message: "unsupported checker", Fatal: true}
 	}
 }
 
-func exactFiles(request FileRequest, ignoreTrailing bool) Outcome {
+// defaultFiles compares ignoring trailing whitespace on each line and trailing
+// newlines, which is the v3 default grading policy.
+func defaultFiles(request FileRequest) Outcome {
 	actual, err := os.Open(request.ActualPath)
 	if err != nil {
 		return Outcome{Message: "read output failed", Fatal: true}
 	}
 	defer actual.Close()
-	expected, err := os.Open(request.ExpectedPath)
+	expected, err := os.Open(request.AnswerPath)
 	if err != nil {
-		return Outcome{Message: "read expected output failed", Fatal: true}
+		return Outcome{Message: "read answer failed", Fatal: true}
 	}
 	defer expected.Close()
-	actualInfo, actualStatErr := actual.Stat()
-	expectedInfo, expectedStatErr := expected.Stat()
-	if actualStatErr != nil || expectedStatErr != nil || !actualInfo.Mode().IsRegular() || !expectedInfo.Mode().IsRegular() {
-		return Outcome{Message: "checker input is not regular", Fatal: true}
-	}
-	equal, err := streamsEqual(actual, expected)
-	if err != nil {
-		return Outcome{Message: "read checker input failed", Fatal: true}
-	}
-	if !equal && ignoreTrailing && trailingEqual(actual, expected) {
-		equal = true
-	}
-	if equal {
+	if trailingEqual(actual, expected) {
 		return Outcome{Accepted: true, Score: 100}
 	}
 	return Outcome{Message: "output differs", Score: 0}
 }
 
-func tokenFiles(request FileRequest) Outcome {
-	actual, err := os.Open(request.ActualPath)
-	if err != nil {
-		return Outcome{Message: "read output failed", Fatal: true}
+// testlib runs the compiled checker with the testlib argument convention:
+// argv = [input, answer, output]; exit 0 accepts (stdout may carry "points"),
+// exit 1/2 reject, anything else is a checker failure.
+func (e Evaluator) testlib(ctx context.Context, request FileRequest) Outcome {
+	if e.Runner == nil || request.ExecutablePath == "" {
+		return Outcome{Message: "testlib checker is not configured", Fatal: true}
 	}
-	defer actual.Close()
-	expected, err := os.Open(request.ExpectedPath)
-	if err != nil {
-		return Outcome{Message: "read expected output failed", Fatal: true}
-	}
-	defer expected.Close()
-	actualCount, actualTokenErr := remainingTokens(bufio.NewReader(actual))
-	expectedCount, expectedTokenErr := remainingTokens(bufio.NewReader(expected))
-	if actualTokenErr != nil || expectedTokenErr != nil {
-		return Outcome{Message: "read checker input failed", Fatal: true}
-	}
-	if actualCount != expectedCount {
-		return Outcome{Message: fmt.Sprintf("expected %d tokens, got %d", expectedCount, actualCount), Score: 0}
-	}
-	if _, err := actual.Seek(0, io.SeekStart); err != nil {
-		return Outcome{Message: "read output failed", Fatal: true}
-	}
-	if _, err := expected.Seek(0, io.SeekStart); err != nil {
-		return Outcome{Message: "read expected output failed", Fatal: true}
-	}
-	actualReader, expectedReader := bufio.NewReader(actual), bufio.NewReader(expected)
-	for i := int64(1); i <= actualCount; i++ {
-		left, leftEOF, leftErr := nextToken(actualReader)
-		right, rightEOF, rightErr := nextToken(expectedReader)
-		if leftErr != nil || rightErr != nil || leftEOF || rightEOF {
-			return Outcome{Message: "read checker input failed", Fatal: true}
-		}
-		if left != right {
-			return Outcome{Message: fmt.Sprintf("token %d differs", i), Score: 0}
-		}
-	}
-	return Outcome{Accepted: true, Score: 100}
-}
-
-func (e Evaluator) custom(ctx context.Context, request FileRequest) Outcome {
-	if e.Runner == nil || e.Loader.Loaders == nil || e.Config.Executable == nil {
-		return Outcome{Message: "custom checker is not configured", Fatal: true}
-	}
-	dir, err := os.MkdirTemp(request.WorkDir, "checker-")
+	dir, err := os.MkdirTemp(request.WorkDir, "checker-run-")
 	if err != nil {
 		return Outcome{Message: "create checker workspace failed", Fatal: true}
 	}
-	executable := filepath.Join(dir, "checker")
-	if err := e.Loader.Load(ctx, e.Transfer, *e.Config.Executable, executable); err != nil {
-		return Outcome{Message: "load checker failed", Fatal: true}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0777); err != nil {
+		return Outcome{Message: "prepare checker workspace failed", Fatal: true}
 	}
-	if err := os.Chmod(executable, 0755); err != nil {
-		return Outcome{Message: "prepare checker failed", Fatal: true}
-	}
-	defaultArgs := []string{"{input}", "{expected}", "{actual}"}
-	args := e.Config.Args
-	if len(args) == 0 {
-		args = defaultArgs
-	}
-	args = substitutePaths(args, map[string]string{
-		"input": request.InputPath, "expected": request.ExpectedPath, "actual": request.ActualPath,
-	})
 	stdout := filepath.Join(dir, "checker.stdout")
 	stderr := filepath.Join(dir, "checker.stderr")
-	mounts := []sandbox.Mount{{Host: request.WorkDir, Container: request.WorkDir, ReadOnly: true}}
-	if request.PrivateDir != "" {
-		mounts = append(mounts, sandbox.Mount{Host: request.PrivateDir, Container: request.PrivateDir, ReadOnly: true})
+	// The checker binary lives in its compile workspace; both it and the case
+	// files must be visible inside the sandbox.
+	mounts := []sandbox.Mount{{Host: request.PrivateDir, Container: request.PrivateDir}}
+	if executableDir := filepath.Dir(request.ExecutablePath); executableDir != request.PrivateDir {
+		mounts = append(mounts, sandbox.Mount{Host: executableDir, Container: executableDir, ReadOnly: true})
+	}
+	if actualDir := filepath.Dir(request.ActualPath); actualDir != request.PrivateDir {
+		mounts = append(mounts, sandbox.Mount{Host: actualDir, Container: actualDir, ReadOnly: true})
 	}
 	result := e.Runner.Run(ctx, sandbox.Command{
-		Program: executable, Args: args, Dir: dir,
+		Program: request.ExecutablePath,
+		// testlib checkers receive [input, output, answer]: inf, ouf, ans.
+		Args: []string{request.InputPath, request.ActualPath, request.AnswerPath},
+		Dir:     dir,
 		Limits: sandbox.Limits{
 			Wall: checkerTime(request.Limits), CPU: checkerTime(request.Limits),
-			MemoryBytes: maxI64(request.Limits.Memory(), int64(256<<20)), OutputBytes: int64(1 << 20), Processes: 16,
+			MemoryBytes: maxI64(request.Limits.Memory(), int64(256<<20)), OutputBytes: 1 << 20, Processes: 16,
 		},
 		StdoutPath: stdout, StderrPath: stderr, Stdin: []byte{},
-		Mounts: mounts,
+		Mounts: mounts, Env: []string{"PATH=/usr/bin:/bin"},
 	})
-	message := readBounded(stdout, 4096)
+	message := sanitizeMessage(string(readBounded(stdout, 4096)))
 	if message == "" {
-		message = strings.TrimSpace(string(readBounded(stderr, 4096)))
+		message = sanitizeMessage(string(readBounded(stderr, 4096)))
 	}
-	message = sanitizeCheckerPaths(message, request)
 	switch {
 	case result.SandboxError:
 		return Outcome{Message: "checker sandbox failed", Fatal: true}
@@ -230,28 +170,90 @@ func (e Evaluator) custom(ctx context.Context, request FileRequest) Outcome {
 		return Outcome{Message: "checker time limit exceeded", Fatal: true}
 	case result.OutputLimit:
 		return Outcome{Message: "checker output limit exceeded", Fatal: true}
-	case result.ExitCode == ExitAccept || result.ExitCode == ExitSpecial:
-		return Outcome{Accepted: true, Score: 100, Message: message}
-	case result.ExitCode == ExitWrong:
+	case result.ExitCode == ExitOk:
+		score, pointsMessage := parseTestlibPoints(readBounded(stdout, 4096))
+		if pointsMessage != "" {
+			message = pointsMessage
+		}
+		return Outcome{Accepted: true, Score: score, Message: message}
+	case result.ExitCode == ExitWa, result.ExitCode == ExitPe:
 		return Outcome{Score: 0, Message: message}
 	default:
-		if result.Err != nil && result.ExitCode == 0 {
-			return Outcome{Message: "checker failed", Fatal: true}
-		}
 		return Outcome{Message: message, Fatal: true}
 	}
 }
 
-func sanitizeCheckerPaths(message string, request FileRequest) string {
-	for _, prefix := range []string{request.WorkDir, request.PrivateDir} {
-		if prefix == "" {
-			continue
+// parseTestlibPoints reads the optional "points <n> [<max>]" line a testlib
+// checker emits for partial credit. Scores are normalized to 0..100.
+func parseTestlibPoints(stdout []byte) (int, string) {
+	scanner := bufio.NewScanner(bytes.NewReader(stdout))
+	message := strings.Builder{}
+	for scanner.Scan() {
+		line := scanner.Text()
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "points" {
+			points, err := strconv.ParseFloat(fields[1], 64)
+			if err != nil || points < 0 {
+				continue
+			}
+			maximum := 100.0
+			if len(fields) >= 3 {
+				if parsed, err := strconv.ParseFloat(fields[2], 64); err == nil && parsed > 0 {
+					maximum = parsed
+				}
+			}
+			percent := points / maximum * 100
+			if percent > 100 {
+				percent = 100
+			}
+			return int(percent + 0.5), sanitizeMessage(message.String())
 		}
-		prefix = filepath.Clean(prefix) + string(os.PathSeparator)
-		message = strings.ReplaceAll(message, prefix, "[workspace]/")
-		message = strings.ReplaceAll(message, filepath.Clean(prefix), "[workspace]")
+		message.WriteString(line)
+		message.WriteString("\n")
 	}
-	return strings.TrimSpace(message)
+	return 100, sanitizeMessage(message.String())
+}
+
+func checkerTime(limits judge.Limits) time.Duration {
+	limit := limits.CPU()
+	if wall := limits.Wall(); wall > limit {
+		limit = wall
+	}
+	if limit < 5*time.Second {
+		limit = 5 * time.Second
+	}
+	if limit > 30*time.Second {
+		limit = 30 * time.Second
+	}
+	return limit
+}
+
+func maxI64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func sanitizeMessage(value string) string {
+	if len(value) > 4096 {
+		value = value[:4096]
+	}
+	return strings.TrimSpace(value)
+}
+
+func readBounded(path string, limit int64) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	data := make([]byte, limit+1)
+	n, _ := io.ReadFull(f, data)
+	if int64(n) > limit {
+		n = int(limit)
+	}
+	return data[:n]
 }
 
 func streamsEqual(left, right io.Reader) (bool, error) {
@@ -269,101 +271,95 @@ func streamsEqual(left, right io.Reader) (bool, error) {
 		if n != m || !bytes.Equal(leftBuffer[:n], rightBuffer[:m]) {
 			return false, nil
 		}
-		if err == io.EOF && rightErr == io.EOF {
-			break
-		}
 		if err == io.EOF || rightErr == io.EOF {
-			return false, nil
+			return true, nil
 		}
 	}
-	return true, nil
 }
 
+// trailingEqual compares with per-line trailing whitespace stripped and
+// trailing blank lines ignored.
 func trailingEqual(actual, expected *os.File) bool {
-	actualSize, actualErr := effectiveSize(actual)
-	expectedSize, expectedErr := effectiveSize(expected)
-	if actualErr != nil || expectedErr != nil {
+	leftLines, leftErr := normalizedLines(actual)
+	rightLines, rightErr := normalizedLines(expected)
+	if leftErr != nil || rightErr != nil {
 		return false
 	}
-	if actualSize == 0 && expectedSize == 0 {
-		return true
+	if len(leftLines) != len(rightLines) {
+		return false
+	}
+	for i := range leftLines {
+		if leftLines[i] != rightLines[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizedLines(file *os.File) ([]string, error) {
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	lines := make([]string, 0, 16)
+	for scanner.Scan() {
+		lines = append(lines, strings.TrimRight(scanner.Text(), " \t\r"))
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	for len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines, nil
+}
+
+func tokenFiles(request FileRequest) Outcome {
+	actual, err := os.Open(request.ActualPath)
+	if err != nil {
+		return Outcome{Message: "read output failed", Fatal: true}
+	}
+	defer actual.Close()
+	expected, err := os.Open(request.AnswerPath)
+	if err != nil {
+		return Outcome{Message: "read answer failed", Fatal: true}
+	}
+	defer expected.Close()
+	actualCount, actualTokenErr := remainingTokens(bufio.NewReader(actual))
+	expectedCount, expectedTokenErr := remainingTokens(bufio.NewReader(expected))
+	if actualTokenErr != nil || expectedTokenErr != nil {
+		return Outcome{Message: "read checker input failed", Fatal: true}
+	}
+	if actualCount != expectedCount {
+		return Outcome{Message: fmt.Sprintf("expected %d tokens, got %d", expectedCount, actualCount), Score: 0}
 	}
 	if _, err := actual.Seek(0, io.SeekStart); err != nil {
-		return false
+		return Outcome{Message: "read output failed", Fatal: true}
 	}
 	if _, err := expected.Seek(0, io.SeekStart); err != nil {
-		return false
+		return Outcome{Message: "read answer failed", Fatal: true}
 	}
-	equal, err := streamsEqual(io.LimitReader(actual, actualSize), io.LimitReader(expected, expectedSize))
-	return err == nil && equal
-}
-
-func effectiveSize(file *os.File) (int64, error) {
-	size, err := file.Seek(0, io.SeekEnd)
-	if err != nil {
-		return 0, err
+	actualReader, expectedReader := bufio.NewReader(actual), bufio.NewReader(expected)
+	for i := int64(1); i <= actualCount; i++ {
+		left, leftEOF, leftErr := nextToken(actualReader)
+		right, rightEOF, rightErr := nextToken(expectedReader)
+		if leftErr != nil || rightErr != nil || leftEOF || rightEOF {
+			return Outcome{Message: "read checker input failed", Fatal: true}
+		}
+		if left != right {
+			return Outcome{Message: fmt.Sprintf("token %d differs", i), Score: 0}
+		}
 	}
-	buffer := make([]byte, 64<<10)
-	for size > 0 {
-		start := size - int64(len(buffer))
-		if start < 0 {
-			start = 0
-		}
-		n, err := file.ReadAt(buffer[:size-start], start)
-		if err != nil && err != io.EOF {
-			return 0, err
-		}
-		for i := n - 1; i >= 0; i-- {
-			switch buffer[i] {
-			case ' ', '	', '\r', '\n':
-			default:
-				return start + int64(i) + 1, nil
-			}
-		}
-		size = start
-	}
-	return 0, nil
-}
-
-func nextToken(reader *bufio.Reader) (string, bool, error) {
-	for {
-		r, size, err := reader.ReadRune()
-		if err == io.EOF {
-			return "", true, nil
-		}
-		if err != nil {
-			return "", false, err
-		}
-		if !unicode.IsSpace(r) {
-			token := make([]byte, 0, 64)
-			token = append(token, []byte(string(r))...)
-			for {
-				r, _, err := reader.ReadRune()
-				if err == io.EOF {
-					return string(token), false, nil
-				}
-				if err != nil {
-					return "", false, err
-				}
-				if unicode.IsSpace(r) {
-					return string(token), false, nil
-				}
-				token = append(token, []byte(string(r))...)
-				if len(token) > 64<<20 {
-					return "", false, errors.New("checker token is too large")
-				}
-			}
-		}
-		_ = size
-	}
+	return Outcome{Accepted: true, Score: 100}
 }
 
 func remainingTokens(reader *bufio.Reader) (int64, error) {
-	var count int64
+	count := int64(0)
 	for {
 		_, eof, err := nextToken(reader)
 		if err != nil {
-			return count, err
+			return 0, err
 		}
 		if eof {
 			return count, nil
@@ -372,41 +368,35 @@ func remainingTokens(reader *bufio.Reader) (int64, error) {
 	}
 }
 
-func readBounded(path string, n int64) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	data := make([]byte, n+1)
-	read, _ := io.ReadFull(f, data)
-	if int64(read) > n {
-		read = int(n)
-	}
-	return strings.TrimSpace(string(data[:read]))
-}
-
-func substitutePaths(values []string, replacements map[string]string) []string {
-	result := make([]string, len(values))
-	for i, value := range values {
-		for key, replacement := range replacements {
-			value = strings.ReplaceAll(value, "{"+key+"}", replacement)
+func nextToken(reader *bufio.Reader) (string, bool, error) {
+	builder := strings.Builder{}
+	sawToken := false
+	for {
+		ch, _, err := reader.ReadRune()
+		if err == io.EOF {
+			if sawToken {
+				return builder.String(), false, nil
+			}
+			return "", true, nil
 		}
-		result[i] = value
+		if err != nil {
+			return "", false, err
+		}
+		if isSpaceRune(ch) {
+			if sawToken {
+				return builder.String(), false, nil
+			}
+			continue
+		}
+		sawToken = true
+		builder.WriteRune(ch)
 	}
-	return result
 }
 
-func checkerTime(l judge.Limits) time.Duration {
-	if l.Wall() > 10_000_000_000 {
-		return 10 * time.Second
+func isSpaceRune(ch rune) bool {
+	switch ch {
+	case ' ', '\t', '\n', '\r', '\v', '\f':
+		return true
 	}
-	return l.Wall()
-}
-
-func maxI64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
+	return false
 }

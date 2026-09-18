@@ -8,10 +8,10 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const validV2Job = `{"schema_version":2,"message_type":"judge.job","payload":{"job_id":"j1","submission_id":"s1","revision_no":1,"run_id":"r1","attempt":1,"problem_id":"p1","problem_type":"output_only","source":{"transfer_kind":"temp_file","path":"answer.txt","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size_bytes":0},"transfer":{"kind":"temp_directory","root_path":"/tmp/problem/s1/1"},"tests":[{"case_id":"t1","expected_output":{"transfer_kind":"temp_file","path":"expected.txt","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size_bytes":0}}]}}`
+const validV3Job = `{"job_id":"j1","submission_id":"s1","run_id":"r1","attempt":1,"problem_id":"p1","problem_type":"output_only","storage":{"kind":"minio","endpoint":"objects.test:9000","bucket":"hs-oj"},"files":[{"id":"11111111-0000-4000-8000-000000000001","kind":"source","object_key":"userdata/1","sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":0},{"id":"22222222-0000-4000-8000-000000000002","kind":"answer","object_key":"testdata/2","sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":0}],"sources":[{"role":"main","file_id":"11111111-0000-4000-8000-000000000001"}],"tests":[{"case_id":"t1","answer":"22222222-0000-4000-8000-000000000002"}]}`
 
-func TestParseJobV2(t *testing.T) {
-	job, err := ParseJob(Message{ID: "1", Body: []byte(validV2Job)})
+func TestParseJobV3(t *testing.T) {
+	job, err := ParseJob(Message{ID: "1", Body: []byte(`{"schema_version":3,"message_type":"judge.job","payload":` + validV3Job + `}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,16 +31,16 @@ func TestRedisMessageRebuildsEnvelope(t *testing.T) {
 	message := redisMessage(redis.XMessage{
 		ID: "1-1",
 		Values: map[string]any{
-			"schema_version": "2",
+			"schema_version": "3",
 			"message_type":   "judge.job",
-			"payload":        `{"job_id":"j1","submission_id":"s1","revision_no":1,"run_id":"r1","attempt":1,"problem_id":"p1","problem_type":"output_only","source":{"transfer_kind":"temp_file","path":"answer.txt","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size_bytes":0},"transfer":{"kind":"temp_directory","root_path":"/tmp/problem/s1/1"},"tests":[{"case_id":"t1","expected_output":{"transfer_kind":"temp_file","path":"expected.txt","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size_bytes":0}}]}`,
+			"payload":        validV3Job,
 		},
 	})
 	job, err := ParseJob(message)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if job.JobID != "j1" || message.Headers["schema_version"] != "2" {
+	if job.JobID != "j1" || message.Headers["schema_version"] != "3" {
 		t.Fatalf("job=%+v headers=%v", job, message.Headers)
 	}
 }

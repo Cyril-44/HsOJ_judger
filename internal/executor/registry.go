@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/cyril/HsOJ_judger/internal/checker"
 	"github.com/cyril/HsOJ_judger/internal/compiler"
 	"github.com/cyril/HsOJ_judger/internal/judge"
 	"github.com/cyril/HsOJ_judger/internal/object"
@@ -20,11 +19,16 @@ type Request struct {
 	Job           judge.Job
 	WorkRoot      string
 	Loader        object.Registry
+	Files         *FileStore
 	Compiler      compiler.FileService
 	Runner        sandbox.Runner
 	GroupRunner   sandbox.GroupRunner
 	Allocator     *scheduler.CPUAllocator
 	MaxConcurrent int
+	// TestlibDir points at the vendored testlib.h; TestlibSHA is its digest and
+	// participates in every testlib compile-cache key.
+	TestlibDir string
+	TestlibSHA string
 }
 
 type Executor interface {
@@ -76,10 +80,3 @@ func (r *Registry) Kinds() []string {
 	return result
 }
 
-func checkerConfig(job judge.Job, test judge.TestCase) (checker.Config, error) {
-	raw := job.Checker
-	if len(test.Checker) > 0 {
-		raw = test.Checker
-	}
-	return checker.Parse(raw)
-}
