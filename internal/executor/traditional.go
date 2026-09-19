@@ -2,6 +2,8 @@ package executor
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -190,6 +192,25 @@ func compileFromPath(ctx context.Context, request Request, language string, defi
 	workspace := filepath.Join(request.WorkRoot, workspaceName)
 	if err := os.MkdirAll(workspace, 0700); err != nil {
 		return nil, compiler.FileResult{Failure: compiler.FailureSandbox, Message: "create object workspace failed"}
+	}
+	// C/C++ submissions may reach testlib.h through a provided header (for
+	// example an interaction.h wrapper), so it is staged for every C/C++
+	// compile alongside any declared config.headers.
+	stagedTestlib := false
+	if isCFamily(definition.Extension) && request.TestlibDir != "" {
+		if includes == nil {
+			includes = make(map[string]string, 1)
+		}
+		if _, ok := includes["testlib.h"]; !ok {
+			includes["testlib.h"] = filepath.Join(request.TestlibDir, "testlib.h")
+			stagedTestlib = true
+		}
+	}
+	if stagedTestlib && cacheKey == "" && request.TestlibSHA != "" {
+		// The compiled unit silently includes testlib.h; fold its digest into
+		// the cache identity so a testlib upgrade invalidates these entries.
+		sum := sha256.Sum256([]byte(sourceSHA + "\x00" + request.TestlibSHA))
+		cacheKey = hex.EncodeToString(sum[:])
 	}
 	result := request.Compiler.Compile(ctx, compiler.FileRequest{
 		Language: language, Definition: definition, SourcePath: sourcePath,
@@ -474,4 +495,12 @@ func mustMarshal(value any) []byte {
 		return []byte("{}")
 	}
 	return data
+}
+
+func isCFamily(extension string) bool {
+	switch extension {
+	case ".c", ".cpp", ".cc", ".cxx":
+		return true
+	}
+	return false
 }

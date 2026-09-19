@@ -25,12 +25,42 @@ const (
 	KindToken   = "token"
 	KindTestlib = "testlib"
 
-	// testlib exit statuses (testlib.h _ok/_wa/_pe/_fail family).
-	ExitOk   = 0
-	ExitWa   = 1
-	ExitPe   = 2
-	ExitFail = 3
+	// testlib exit statuses for the default (non-TESTSYS) build: OK=0,
+	// WA=1, PE=2 (UNEXPECTED_EOF=8 behaves as PE), DIRT=4, FAIL=6 (EJUDGE
+	// builds use 3, so both are honored). POINTS=7 is quitp(points), which
+	// prints a "points X[.Y]" line. _pc(points) exits with the points value
+	// itself (PC_BASE_EXIT_CODE defaults to 0), so partial credit is detected
+	// by the printed points line rather than by any fixed exit code.
+	ExitOk            = 0
+	ExitWa            = 1
+	ExitPe            = 2
+	ExitDirt          = 4
+	ExitPoints        = 7
+	ExitUnexpectedEOF = 8
+	ExitFail          = 6
+	ExitFailLegacy    = 3
 )
+
+// IsWrongAnswerExit reports whether a testlib exit code means wrong answer
+// (or presentation error, graded identically).
+func IsWrongAnswerExit(code int) bool { return isWrongAnswerExit(code) }
+
+func isWrongAnswerExit(code int) bool {
+	return code == ExitWa || code == ExitPe || code == ExitUnexpectedEOF
+}
+
+// PointsOutcome decodes a partial-credit finish: a points line in the
+// program output turns an otherwise-unclassified exit into a scored
+// acceptance. ok reports whether such a line was found.
+func PointsOutcome(stdout, stderr []byte) (score int, message string, ok bool) {
+	if score, message, found := ParseTestlibPoints(stdout); found {
+		return score, message, true
+	}
+	if score, message, found := ParseTestlibPoints(stderr); found {
+		return score, message, true
+	}
+	return 0, "", false
+}
 
 // Config selects the evaluation mode. The zero value is the default comparer,
 // which ignores trailing whitespace on each line and trailing newlines.
@@ -171,21 +201,28 @@ func (e Evaluator) testlib(ctx context.Context, request FileRequest) Outcome {
 	case result.OutputLimit:
 		return Outcome{Message: "checker output limit exceeded", Fatal: true}
 	case result.ExitCode == ExitOk:
-		score, pointsMessage := parseTestlibPoints(readBounded(stdout, 4096))
+		score, pointsMessage, _ := ParseTestlibPoints(readBounded(stdout, 4096))
 		if pointsMessage != "" {
 			message = pointsMessage
 		}
 		return Outcome{Accepted: true, Score: score, Message: message}
-	case result.ExitCode == ExitWa, result.ExitCode == ExitPe:
+	case isWrongAnswerExit(result.ExitCode):
 		return Outcome{Score: 0, Message: message}
 	default:
+		if score, pointsMessage, found := PointsOutcome(readBounded(stdout, 4096), readBounded(stderr, 4096)); found {
+			if pointsMessage != "" {
+				message = pointsMessage
+			}
+			return Outcome{Accepted: true, Score: score, Message: message}
+		}
 		return Outcome{Message: message, Fatal: true}
 	}
 }
 
-// parseTestlibPoints reads the optional "points <n> [<max>]" line a testlib
-// checker emits for partial credit. Scores are normalized to 0..100.
-func parseTestlibPoints(stdout []byte) (int, string) {
+// ParseTestlibPoints reads the optional "points <n> [<max>]" line a testlib
+// program emits for partial credit. Scores are normalized to 0..100; ok
+// reports whether a points line was present at all.
+func ParseTestlibPoints(stdout []byte) (int, string, bool) {
 	scanner := bufio.NewScanner(bytes.NewReader(stdout))
 	message := strings.Builder{}
 	for scanner.Scan() {
@@ -206,12 +243,12 @@ func parseTestlibPoints(stdout []byte) (int, string) {
 			if percent > 100 {
 				percent = 100
 			}
-			return int(percent + 0.5), sanitizeMessage(message.String())
+			return int(percent + 0.5), sanitizeMessage(message.String()), true
 		}
 		message.WriteString(line)
 		message.WriteString("\n")
 	}
-	return 100, sanitizeMessage(message.String())
+	return 100, sanitizeMessage(message.String()), false
 }
 
 func checkerTime(limits judge.Limits) time.Duration {

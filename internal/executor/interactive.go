@@ -227,12 +227,17 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 		base.Verdict, base.Message = judge.VerdictSystemError, "interactor time limit exceeded"
 	case judgeResult.ExitCode == checker.ExitOk:
 		base.Verdict, base.Score = judge.VerdictAccepted, 100
-	case judgeResult.ExitCode == checker.ExitWa, judgeResult.ExitCode == checker.ExitPe:
+	case checker.IsWrongAnswerExit(judgeResult.ExitCode):
 		base.Verdict, base.Message = judge.VerdictWrongAnswer, boundedFileMessage(interactorStderr, 4096)
 		base.CheckerMessage = boundedFileMessage(interactorStderr, 4096)
 	default:
+		// quitp/_pc finishes carry a points line in the interactor output.
+		if points, _, found := checker.PointsOutcome(nil, []byte(boundedFileMessage(interactorStderr, 4096))); found {
+			base.Verdict, base.Score = judge.VerdictAccepted, clampScore(points)
+			return finish()
+		}
 		base.Verdict = judge.VerdictSystemError
-		base.Message = "interactor failed: " + boundedFileMessage(interactorStderr, 512)
+		base.Message = fmt.Sprintf("interactor failed (exit %d): %s", judgeResult.ExitCode, boundedFileMessage(interactorStderr, 512))
 	}
 	return finish()
 }

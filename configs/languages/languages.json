@@ -1,25 +1,69 @@
 {
   "go": {
     "name": "Go",
-    "source_extensions": [".go"],
-    "compile": ["/usr/bin/go", "build", "-trimpath", "-o", "{output}", "{source}"],
-    "run": ["{binary}"]
+    "source_extensions": [
+      ".go"
+    ],
+    "compile": [
+      "/usr/bin/go",
+      "build",
+      "-trimpath",
+      "-o",
+      "{output}",
+      "{source}"
+    ],
+    "run": [
+      "{binary}"
+    ]
   },
   "cpp": {
     "name": "C++",
-    "source_extensions": [".cpp", ".cc", ".cxx"],
-    "compile": ["/usr/bin/g++", "-std=c++17", "-O2", "-pipe", "-o", "{output}", "{source}"],
-    "run": ["{binary}"]
+    "source_extensions": [
+      ".cpp",
+      ".cc",
+      ".cxx"
+    ],
+    "compile": [
+      "/usr/bin/g++",
+      "-std=c++17",
+      "-O2",
+      "-pipe",
+      "-I.",
+      "-o",
+      "{output}",
+      "{source}"
+    ],
+    "run": [
+      "{binary}"
+    ]
   },
   "c": {
     "name": "C",
-    "source_extensions": [".c"],
-    "compile": ["/usr/bin/gcc", "-std=c11", "-O2", "-pipe", "-o", "{output}", "{source}"],
-    "run": ["{binary}"]
+    "source_extensions": [
+      ".c"
+    ],
+    "compile": [
+      "/usr/bin/gcc",
+      "-std=c11",
+      "-O2",
+      "-pipe",
+      "-I.",
+      "-o",
+      "{output}",
+      "{source}"
+    ],
+    "run": [
+      "{binary}"
+    ]
   },
   "python": {
     "name": "Python",
-    "source_extensions": [".py"],
-    "run": ["/usr/bin/python3", "{source}"]
+    "source_extensions": [
+      ".py"
+    ],
+    "run": [
+      "/usr/bin/python3",
+      "{source}"
+    ]
   }
 }

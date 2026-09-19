@@ -144,7 +144,9 @@ func testlibLanguage() compiler.Language {
 		Name:      "cpp-testlib",
 		Extension: ".cpp",
 		Compile: []string{
-			"/usr/bin/g++", "-std=c++17", "-O2", "-pipe", "-w", "-o", "{output}", "{source}",
+			// -I. makes both quoted and angle-bracket testlib includes resolve:
+			// the sandbox cwd is the workspace where testlib.h is staged.
+			"/usr/bin/g++", "-std=c++17", "-O2", "-pipe", "-w", "-I.", "-o", "{output}", "{source}",
 		},
 		Run: []string{"{binary}"},
 	}
@@ -213,7 +215,7 @@ func linkSingleSourceProgram(ctx context.Context, request Request, store *FileSt
 	}
 	mounts := []sandbox.Mount{{Host: runDir, Container: runDir}}
 	args := []string{
-		"/usr/bin/g++", "-std=c++17", "-O2", "-pipe", "-w",
+		"/usr/bin/g++", "-std=c++17", "-O2", "-pipe", "-w", "-I.",
 		"-o", destination, harnessCopy, userCopy,
 	}
 	result := request.Runner.Run(ctx, sandbox.Command{

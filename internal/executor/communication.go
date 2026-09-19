@@ -303,10 +303,16 @@ func runDualSourceCase(ctx context.Context, request Request, index int, builds m
 			verdict, message = judge.VerdictSystemError, "interactor time limit exceeded"
 		case judgeResult.ExitCode == checker.ExitOk:
 			verdict = judge.VerdictAccepted
-		case judgeResult.ExitCode == checker.ExitWa, judgeResult.ExitCode == checker.ExitPe:
+		case checker.IsWrongAnswerExit(judgeResult.ExitCode):
 			verdict, message = judge.VerdictWrongAnswer, boundedFileMessage(interactorStderr, 4096)
 		default:
-			verdict, message = judge.VerdictSystemError, "interactor failed"
+			// quitp/_pc finishes carry a points line in the interactor output.
+			if points, _, found := checker.PointsOutcome(nil, []byte(boundedFileMessage(interactorStderr, 4096))); found {
+				verdict = judge.VerdictAccepted
+				base.Score = clampScore(points)
+			} else {
+				verdict, message = judge.VerdictSystemError, fmt.Sprintf("interactor failed (exit %d): %s", judgeResult.ExitCode, boundedFileMessage(interactorStderr, 512))
+			}
 		}
 	}
 	base.TimeMS, base.MemoryKB = elapsed.Milliseconds(), memory
