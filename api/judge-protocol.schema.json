@@ -432,6 +432,11 @@
             "fpc"
           ],
           "description": "Compiler/flag selector: cpp 11|14|17|20|23, java 8|11|17|21|25, pascal fpc."
+        },
+        "language_options": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Optional problem-pinned extra compiler flags (server-validated charset). Split on whitespace and appended to the compiler argv verbatim; never a shell string. cpp/java: appended after the sources; pascal: inserted before the source names."
         }
       },
       "allOf": [

@@ -120,3 +120,28 @@ func TestTcClassPascal(t *testing.T) {
 		t.Fatalf("result=%+v case=%+v compile=%q msg=%q", got, got.CaseResults[0], got.CompileError, got.CaseResults[0].Message)
 	}
 }
+
+func TestTcClassLanguageOptions(t *testing.T) {
+	// The pinned flag defines a macro the submission relies on; a -l style
+	// flag would have to land after the sources.
+	b := newJobBuilder(judge.ProblemTcClass, "cpp")
+	b.source([]byte("class Solution {\npublic:\n  int sum(int a, int b) { return a + b + EXTRA; }\n};\n"))
+	b.job.Config.GraderSignature = sumSignature
+	b.job.LanguageOptions = "-DEXTRA=100"
+	b.testCase("case", "1\n2\n", "103")
+	got := runRequest(t, b.job2(), b.store)
+	if got.Verdict != judge.VerdictAccepted {
+		t.Fatalf("result=%+v case=%+v compile=%q", got, got.CaseResults[0], got.CompileError)
+	}
+}
+
+func TestTcClassRejectsOversizedLanguageOptions(t *testing.T) {
+	b := newJobBuilder(judge.ProblemTcClass, "cpp")
+	b.source([]byte("class Solution {\npublic:\n  int sum(int a, int b) { return a + b; }\n};\n"))
+	b.job.Config.GraderSignature = sumSignature
+	b.job.LanguageOptions = strings.Repeat("x", int(judge.MaxLanguageOptions)+1)
+	b.testCase("case", "1\n2\n", "3")
+	if err := b.job2().Validate(); err == nil {
+		t.Fatal("oversized language_options was not rejected")
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/cyril/HsOJ_judger/internal/checker"
@@ -143,6 +144,8 @@ func tcCompile(ctx context.Context, request Request, signature *tcSignature) (*t
 			files = append(files, "tc_main.cpp")
 		}
 		args := append([]string{"/usr/bin/g++", "-std=" + tcCppStd(job.LanguageVersion), "-O2", "-pipe", "-w", "-I.", "-o", "program"}, files...)
+		// After the sources: g++ linker options such as -lfoo are order-sensitive.
+		args = append(args, tcExtraArgs(job)...)
 		if message := tcSandboxCompile(ctx, request, buildDir, args); message != "" {
 			return nil, message
 		}
@@ -188,6 +191,7 @@ func tcCompile(ctx context.Context, request Request, signature *tcSignature) (*t
 			sources = append(sources, "TCRunner.java")
 		}
 		args := append([]string{resolveBinary("javac"), "-J-Xmx512m", "--release", tcJavaRelease(job.LanguageVersion), "-nowarn", "-d", "."}, sources...)
+		args = append(args, tcExtraArgs(job)...)
 		if message := tcSandboxCompile(ctx, request, buildDir, args); message != "" {
 			return nil, message
 		}
@@ -224,7 +228,10 @@ func tcCompile(ctx context.Context, request Request, signature *tcSignature) (*t
 		// directory; everything is staged inside buildDir so relative names
 		// survive the sandbox view of the workspace.
 		backend := resolveFpc()
-		args := append([]string{backend, "-O2", "-Fu.", "-oprogram"}, sources...)
+		// fpc options must come before the source names: anything trailing is
+		// parsed as another source file.
+		args := append([]string{backend, "-O2", "-Fu.", "-oprogram"}, tcExtraArgs(job)...)
+		args = append(args, sources...)
 		if rtl := fpcRTLDir(backend); rtl != "" {
 			// The sandbox has no fpc.cfg; without the RTL unit path even
 			// `uses SysUtils` fails to compile.
@@ -300,6 +307,16 @@ func resolveBinary(name string) string {
 		return resolved
 	}
 	return path
+}
+
+// tcExtraArgs splits job.LanguageOptions on whitespace into compiler argv
+// entries. The server validates the charset; the worker only bounds and
+// splits, always staying with a fixed argv array (never a shell string).
+func tcExtraArgs(job judge.Job) []string {
+	if strings.TrimSpace(job.LanguageOptions) == "" {
+		return nil
+	}
+	return strings.Fields(job.LanguageOptions)
 }
 
 // tcSandboxCompile runs one compiler invocation inside the sandbox and
