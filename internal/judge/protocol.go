@@ -68,6 +68,9 @@ const (
 	ProblemInteractive   = "interactive"
 	ProblemCommunication = "communication"
 	ProblemOutputOnly    = "output_only"
+	// ProblemTcClass grades a solution class through a generated or
+	// problem-provided harness; the grading pipeline is the batch one.
+	ProblemTcClass = "tc_class"
 )
 
 type Verdict string
@@ -186,6 +189,13 @@ type ProblemConfig struct {
 	Communication *CommunicationConfig `json:"communication,omitempty"`
 	Headers       []HeaderSpec         `json:"headers,omitempty"`
 	Wrap          *WrapConfig          `json:"wrap,omitempty"`
+	// Grader references an optional problem-provided harness (file kind
+	// harness). When absent, tc_class jobs must carry GraderSignature and the
+	// worker generates the per-language harness.
+	Grader *FileRef `json:"grader,omitempty"`
+	// GraderSignature is the solution method signature in C++ notation, e.g.
+	// "int findSubset(vector<int> numbers)".
+	GraderSignature string `json:"grader_signature,omitempty"`
 }
 
 type Limits struct {
@@ -242,6 +252,9 @@ type Job struct {
 	ProblemID    string        `json:"problem_id,omitempty"`
 	ProblemType  string        `json:"problem_type"`
 	Language     string        `json:"language,omitempty"`
+	// LanguageVersion selects compiler std/flag variants where supported
+	// (cpp: 11|14|17|20|23, java: 8|11|17|21|25, pascal: "fpc").
+	LanguageVersion string `json:"language_version,omitempty"`
 	Storage      StorageSpec   `json:"storage"`
 	Files        []FileEntry   `json:"files"`
 	Sources      []SourceSpec  `json:"sources,omitempty"`
@@ -360,7 +373,7 @@ func (j Job) Validate() error {
 		return errors.New("submission_id must be safe")
 	}
 	switch j.ProblemType {
-	case ProblemTraditional, ProblemInteractive, ProblemCommunication, ProblemOutputOnly:
+	case ProblemTraditional, ProblemInteractive, ProblemCommunication, ProblemOutputOnly, ProblemTcClass:
 	default:
 		return fmt.Errorf("unsupported problem_type %q", j.ProblemType)
 	}
@@ -415,6 +428,9 @@ func (j Job) Validate() error {
 	}
 	if len(j.Language) > 64 {
 		return errors.New("language is too long")
+	}
+	if j.LanguageVersion != "" && !validLanguageVersion(j.Language, j.LanguageVersion) {
+		return fmt.Errorf("unsupported language_version %q for %q", j.LanguageVersion, j.Language)
 	}
 	if err := validateLimits(j.Limits); err != nil {
 		return fmt.Errorf("limits: %w", err)
@@ -535,6 +551,11 @@ func (j Job) validateConfig() error {
 			return fmt.Errorf("headers[%d]: %w", i, err)
 		}
 	}
+	if j.Config.Grader != nil {
+		if _, err := j.File(j.Config.Grader.FileID, FileHarness); err != nil {
+			return fmt.Errorf("config.grader: %w", err)
+		}
+	}
 	if j.Config.Wrap != nil {
 		if j.Config.Wrap.Prepend != "" {
 			if _, err := j.File(j.Config.Wrap.Prepend, FileWrap); err != nil {
@@ -575,6 +596,16 @@ func (j Job) validateByProblem() error {
 		}
 		if j.Config.Interactor == nil {
 			return errors.New("interactive requires config.interactor")
+		}
+	case ProblemTcClass:
+		if strings.TrimSpace(j.Language) == "" {
+			return errors.New("language is required")
+		}
+		if !validTcClassLanguage(j.Language) {
+			return fmt.Errorf("unsupported tc_class language %q", j.Language)
+		}
+		if j.Config.Grader == nil && strings.TrimSpace(j.Config.GraderSignature) == "" {
+			return errors.New("tc_class without a grader file requires config.grader_signature")
 		}
 	case ProblemCommunication:
 		if strings.TrimSpace(j.Language) == "" {
@@ -676,6 +707,34 @@ func validateDigest(value string) error {
 }
 
 func safeID(id string) bool { return safeIDPattern.MatchString(id) }
+
+// validTcClassLanguage lists the tc_class solution languages.
+func validTcClassLanguage(language string) bool {
+	switch language {
+	case "cpp", "java", "pascal":
+		return true
+	}
+	return false
+}
+
+// validLanguageVersion checks the version selector per language family.
+func validLanguageVersion(language, version string) bool {
+	switch language {
+	case "cpp":
+		switch version {
+		case "11", "14", "17", "20", "23":
+			return true
+		}
+	case "java":
+		switch version {
+		case "8", "11", "17", "21", "25":
+			return true
+		}
+	case "pascal":
+		return version == "fpc"
+	}
+	return false
+}
 
 func (r *JobResult) Validate() error {
 	if !safeID(r.JobID) || !safeID(r.RunID) || r.Attempt <= 0 {

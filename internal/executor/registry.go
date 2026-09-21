@@ -47,6 +47,7 @@ func NewRegistry() *Registry {
 func DefaultRegistry() *Registry {
 	r := NewRegistry()
 	r.Register(TraditionalExecutor{})
+	r.Register(TcClassExecutor{})
 	r.Register(OutputOnlyExecutor{})
 	r.Register(InteractiveExecutor{})
 	r.Register(CommunicationExecutor{})

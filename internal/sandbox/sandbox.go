@@ -709,9 +709,12 @@ func mapMountPath(path string, mounts []Mount) (string, bool) {
 	return path, false
 }
 
+// isSystemProgram whitelists trusted toolchain locations. /usr/lib is
+// included because JVM and fpc backends live there (javac and fpc resolve
+// through /etc/alternatives to those paths).
 func isSystemProgram(path string) bool {
 	return strings.HasPrefix(path, "/usr/bin/") || strings.HasPrefix(path, "/usr/local/bin/") ||
-		strings.HasPrefix(path, "/bin/")
+		strings.HasPrefix(path, "/bin/") || strings.HasPrefix(path, "/usr/lib/")
 }
 
 func seconds(duration time.Duration) string {
