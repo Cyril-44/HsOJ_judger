@@ -327,15 +327,6 @@
         },
         "wrap": {
           "$ref": "#/$defs/wrap-config"
-        },
-        "grader": {
-          "$ref": "#/$defs/file-ref",
-          "description": "Optional problem-provided harness (file kind harness). C++ graders pull the submission in with #include \"tc_user_source.inc\"; Java graders are compiled alongside the submission class; Pascal graders are programs compiled with the submission unit on their search path."
-        },
-        "grader_signature": {
-          "type": "string",
-          "maxLength": 256,
-          "description": "Solution method signature in C++ notation, e.g. \"int findSubset(vector<int> numbers)\". Required for tc_class when config.grader is absent."
         }
       }
     },
@@ -373,8 +364,7 @@
             "traditional",
             "interactive",
             "communication",
-            "output_only",
-            "tc_class"
+            "output_only"
           ]
         },
         "language": {
@@ -417,26 +407,6 @@
         "created_at": {
           "type": "string",
           "format": "date-time"
-        },
-        "language_version": {
-          "type": "string",
-          "enum": [
-            "11",
-            "14",
-            "17",
-            "20",
-            "23",
-            "8",
-            "21",
-            "25",
-            "fpc"
-          ],
-          "description": "Compiler/flag selector: cpp 11|14|17|20|23, java 8|11|17|21|25, pascal fpc."
-        },
-        "language_options": {
-          "type": "string",
-          "maxLength": 256,
-          "description": "Optional problem-pinned extra compiler flags (server-validated charset). Split on whitespace and appended to the compiler argv verbatim; never a shell string. cpp/java: appended after the sources; pascal: inserted before the source names."
         }
       },
       "allOf": [
@@ -525,27 +495,6 @@
                   "interactor",
                   "communication"
                 ]
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "problem_type": {
-                "const": "tc_class"
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "language",
-              "sources"
-            ],
-            "properties": {
-              "sources": {
-                "minItems": 1,
-                "maxItems": 1
               }
             }
           }

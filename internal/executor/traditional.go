@@ -504,10 +504,3 @@ func isCFamily(extension string) bool {
 	}
 	return false
 }
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
