@@ -113,9 +113,11 @@ const (
 	// MaxArtifactBytes is the soft cap for inline case artifacts (output/feed).
 	// Executors truncate before publishing; the API persists the full copy.
 	MaxArtifactBytes = 64 << 10
-	MaxFiles         = 1024
-	MaxSources       = 4
-	MaxHeaders       = 64
+	MaxFiles          = 1024
+	MaxSources        = 4
+	MaxHeaders        = 64
+	// MaxLanguageOptions bounds the problem-pinned compiler flag string.
+	MaxLanguageOptions = 256
 )
 
 // StorageSpec is the non-secret pointer to the object storage backend.
@@ -176,8 +178,10 @@ type HeaderSpec struct {
 }
 
 type WrapConfig struct {
-	Prepend string `json:"prepend,omitempty"`
-	Append  string `json:"append,omitempty"`
+	// Prepend/Append reference wrap files concatenated around the submission
+	// source before compilation.
+	Prepend *FileRef `json:"prepend,omitempty"`
+	Append  *FileRef `json:"append,omitempty"`
 }
 
 type ProblemConfig struct {
@@ -242,6 +246,13 @@ type Job struct {
 	ProblemID    string        `json:"problem_id,omitempty"`
 	ProblemType  string        `json:"problem_type"`
 	Language     string        `json:"language,omitempty"`
+	// LanguageVersion selects compiler std variants where supported
+	// (cpp: 11|14|17|20|23, c: 11|17). Applies to every compiled problem type.
+	LanguageVersion string `json:"language_version,omitempty"`
+	// LanguageOptions carries problem-pinned extra compiler flags (<=256
+	// chars, server-validated charset). The worker splits on whitespace and
+	// appends them to the compiler argv verbatim; never a shell string.
+	LanguageOptions string `json:"language_options,omitempty"`
 	Storage      StorageSpec   `json:"storage"`
 	Files        []FileEntry   `json:"files"`
 	Sources      []SourceSpec  `json:"sources,omitempty"`
@@ -416,6 +427,15 @@ func (j Job) Validate() error {
 	if len(j.Language) > 64 {
 		return errors.New("language is too long")
 	}
+	if j.LanguageVersion != "" && !validLanguageVersion(j.Language, j.LanguageVersion) {
+		return fmt.Errorf("unsupported language_version %q for %q", j.LanguageVersion, j.Language)
+	}
+	if len(j.LanguageOptions) > MaxLanguageOptions {
+		return fmt.Errorf("language_options must not exceed %d characters", MaxLanguageOptions)
+	}
+	if strings.ContainsAny(j.LanguageOptions, "\x00\n\r") {
+		return errors.New("language_options contains control characters")
+	}
 	if err := validateLimits(j.Limits); err != nil {
 		return fmt.Errorf("limits: %w", err)
 	}
@@ -536,17 +556,17 @@ func (j Job) validateConfig() error {
 		}
 	}
 	if j.Config.Wrap != nil {
-		if j.Config.Wrap.Prepend != "" {
-			if _, err := j.File(j.Config.Wrap.Prepend, FileWrap); err != nil {
+		if j.Config.Wrap.Prepend != nil {
+			if _, err := j.File(j.Config.Wrap.Prepend.FileID, FileWrap); err != nil {
 				return fmt.Errorf("wrap.prepend: %w", err)
 			}
 		}
-		if j.Config.Wrap.Append != "" {
-			if _, err := j.File(j.Config.Wrap.Append, FileWrap); err != nil {
+		if j.Config.Wrap.Append != nil {
+			if _, err := j.File(j.Config.Wrap.Append.FileID, FileWrap); err != nil {
 				return fmt.Errorf("wrap.append: %w", err)
 			}
 		}
-		if j.Config.Wrap.Prepend == "" && j.Config.Wrap.Append == "" {
+		if j.Config.Wrap.Prepend == nil && j.Config.Wrap.Append == nil {
 			return errors.New("wrap must reference at least one file")
 		}
 	}
@@ -676,6 +696,24 @@ func validateDigest(value string) error {
 }
 
 func safeID(id string) bool { return safeIDPattern.MatchString(id) }
+
+// validLanguageVersion checks the std selector per language family. Languages
+// without compilation or without versioned stds accept no value.
+func validLanguageVersion(language, version string) bool {
+	switch language {
+	case "cpp":
+		switch version {
+		case "11", "14", "17", "20", "23":
+			return true
+		}
+	case "c":
+		switch version {
+		case "11", "17":
+			return true
+		}
+	}
+	return false
+}
 
 func (r *JobResult) Validate() error {
 	if !safeID(r.JobID) || !safeID(r.RunID) || r.Attempt <= 0 {

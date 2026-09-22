@@ -298,10 +298,12 @@
       "additionalProperties": false,
       "properties": {
         "prepend": {
-          "$ref": "#/$defs/uuid"
+          "$ref": "#/$defs/file-ref",
+          "description": "Optional wrap file concatenated before the submission source."
         },
         "append": {
-          "$ref": "#/$defs/uuid"
+          "$ref": "#/$defs/file-ref",
+          "description": "Optional wrap file concatenated after the submission source."
         }
       }
     },
@@ -407,6 +409,22 @@
         "created_at": {
           "type": "string",
           "format": "date-time"
+        },
+        "language_version": {
+          "type": "string",
+          "enum": [
+            "11",
+            "14",
+            "17",
+            "20",
+            "23"
+          ],
+          "description": "Compiler std selector: cpp 11|14|17|20|23, c 11|17. Applies to every compiled problem type."
+        },
+        "language_options": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Optional problem-pinned extra compiler flags (server-validated charset). Split on whitespace and appended to the compiler argv verbatim; never a shell string."
         }
       },
       "allOf": [

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -188,7 +189,10 @@ func compileAssembled(ctx context.Context, request Request, language string, def
 
 // compileFromPath compiles through the shared cache; workspaceName is joined
 // under the job work root so it can never escape into the process CWD.
+// LanguageVersion/LanguageOptions are applied here so traditional,
+// interactive, and communication submissions all honor them.
 func compileFromPath(ctx context.Context, request Request, language string, definition compiler.Language, sourcePath, sourceSHA string, includes map[string]string, cacheKey, workspaceName string) (*compiler.FileBuild, compiler.FileResult) {
+	definition = applyLanguageConfig(language, definition, request.Job)
 	workspace := filepath.Join(request.WorkRoot, workspaceName)
 	if err := os.MkdirAll(workspace, 0700); err != nil {
 		return nil, compiler.FileResult{Failure: compiler.FailureSandbox, Message: "create object workspace failed"}
@@ -503,4 +507,37 @@ func isCFamily(extension string) bool {
 		return true
 	}
 	return false
+}
+
+// applyLanguageConfig rewrites the language definition per the job's
+// language_version (cpp/c -std selection) and appends language_options to the
+// compile argv. The transformed definition participates in the compile-cache
+// fingerprint, so different versions/options never share cache entries.
+func applyLanguageConfig(language string, def compiler.Language, job judge.Job) compiler.Language {
+	extra := []string{}
+	if strings.TrimSpace(job.LanguageOptions) != "" {
+		extra = strings.Fields(job.LanguageOptions)
+	}
+	if len(def.Compile) == 0 {
+		return def
+	}
+	compile := append([]string(nil), def.Compile...)
+	prefix := ""
+	switch language {
+	case "cpp":
+		prefix = "-std=c++"
+	case "c":
+		prefix = "-std=c"
+	}
+	if prefix != "" && job.LanguageVersion != "" {
+		for i, arg := range compile {
+			if strings.HasPrefix(arg, "-std=") {
+				compile[i] = prefix + job.LanguageVersion
+				break
+			}
+		}
+	}
+	compile = append(compile, extra...)
+	def.Compile = compile
+	return def
 }

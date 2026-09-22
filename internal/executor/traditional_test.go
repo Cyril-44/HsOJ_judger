@@ -94,7 +94,7 @@ func TestTraditionalWrap(t *testing.T) {
 	b := newJobBuilder(judge.ProblemTraditional, "cpp")
 	b.source([]byte("int ANSWER = 40;"))
 	b.job.Config.Wrap = &judge.WrapConfig{
-		Append: b.addFile(judge.FileWrap, []byte("\n#include <cstdio>\nint main(){ printf(\"%d\\n\", ANSWER + 2); return 0; }\n")),
+		Append: &judge.FileRef{FileID: b.addFile(judge.FileWrap, []byte("\n#include <cstdio>\nint main(){ printf(\"%d\\n\", ANSWER + 2); return 0; }\n"))},
 	}
 	b.testCase("case-1", "", "42")
 	got := runRequest(t, b.job2(), b.store)
@@ -165,5 +165,23 @@ func TestOutputOnly(t *testing.T) {
 	got2 := runRequest(t, b2.job2(), b2.store)
 	if got2.Verdict != judge.VerdictWrongAnswer {
 		t.Fatalf("result=%+v", got2)
+	}
+}
+
+func TestTraditionalLanguageVersionAndOptions(t *testing.T) {
+	// language_version picks the std, language_options defines a macro the
+	// submission needs; both flow into the compile argv.
+	b := newJobBuilder(judge.ProblemTraditional, "cpp")
+	b.source([]byte("class Solution {\npublic:\n  int sum(int a, int b) { return a + b + EXTRA; }\n};\n"))
+	// The generated driver is C++; compile it as the submission unit.
+	b.job.Config.Wrap = &judge.WrapConfig{
+		Append: &judge.FileRef{FileID: b.addFile(judge.FileWrap, []byte("\n#include <cstdio>\nint main(){ Solution s; int a, b; scanf(\"%d %d\", &a, &b); printf(\"%d\\n\", s.sum(a, b)); }\n"))},
+	}
+	b.job.LanguageVersion = "11"
+	b.job.LanguageOptions = "-DEXTRA=100"
+	b.testCase("case", "1 2\n", "103")
+	got := runRequest(t, b.job2(), b.store)
+	if got.Verdict != judge.VerdictAccepted {
+		t.Fatalf("result=%+v case=%+v compile=%q", got, got.CaseResults[0], got.CompileError)
 	}
 }

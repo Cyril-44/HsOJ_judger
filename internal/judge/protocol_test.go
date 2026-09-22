@@ -139,7 +139,7 @@ func TestValidateHeadersAndWrap(t *testing.T) {
 	wrap := entry("ccccaaaa", FileWrap)
 	job.Files = append(job.Files, header, wrap)
 	job.Config.Headers = []HeaderSpec{{Name: "helper.h", FileID: header.ID}}
-	job.Config.Wrap = &WrapConfig{Append: wrap.ID}
+	job.Config.Wrap = &WrapConfig{Append: &FileRef{FileID: wrap.ID}}
 	if err := job.Validate(); err != nil {
 		t.Fatalf("valid headers+wrap: %v", err)
 	}

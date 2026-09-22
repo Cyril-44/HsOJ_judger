@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/cyril/HsOJ_judger/internal/compiler"
@@ -47,15 +48,15 @@ func assembleUnit(ctx context.Context, store *FileStore, job judge.Job, role str
 	}
 
 	wrapped := false
-	if job.Config.Wrap != nil && (job.Config.Wrap.Prepend != "" || job.Config.Wrap.Append != "") {
+	if job.Config.Wrap != nil && (job.Config.Wrap.Prepend != nil || job.Config.Wrap.Append != nil) {
 		var prepend, appendage []byte
-		if job.Config.Wrap.Prepend != "" {
-			if prepend, err = wrapBytes(ctx, store, job.Config.Wrap.Prepend, "prepend"); err != nil {
+		if job.Config.Wrap.Prepend != nil {
+			if prepend, err = wrapBytes(ctx, store, job.Config.Wrap.Prepend.FileID, "prepend"); err != nil {
 				return nil, err
 			}
 		}
-		if job.Config.Wrap.Append != "" {
-			if appendage, err = wrapBytes(ctx, store, job.Config.Wrap.Append, "append"); err != nil {
+		if job.Config.Wrap.Append != nil {
+			if appendage, err = wrapBytes(ctx, store, job.Config.Wrap.Append.FileID, "append"); err != nil {
 				return nil, err
 			}
 		}
@@ -214,10 +215,15 @@ func linkSingleSourceProgram(ctx context.Context, request Request, store *FileSt
 		return err
 	}
 	mounts := []sandbox.Mount{{Host: runDir, Container: runDir}}
+	std := "-std=c++17"
+	if job.LanguageVersion != "" {
+		std = "-std=c++" + job.LanguageVersion
+	}
 	args := []string{
-		"/usr/bin/g++", "-std=c++17", "-O2", "-pipe", "-w", "-I.",
+		"/usr/bin/g++", std, "-O2", "-pipe", "-w", "-I.",
 		"-o", destination, harnessCopy, userCopy,
 	}
+	args = append(args, strings.Fields(job.LanguageOptions)...)
 	result := request.Runner.Run(ctx, sandbox.Command{
 		Program: args[0], Args: args[1:], Dir: runDir,
 		Limits: sandbox.Limits{Wall: 60 * time.Second, CPU: 30 * time.Second,
