@@ -67,3 +67,34 @@ func TestEncodeAndParseResultEnvelope(t *testing.T) {
 		t.Fatalf("parsed=%+v", parsed)
 	}
 }
+
+func TestParseJobIdentity(t *testing.T) {
+	id := ParseJobIdentity([]byte(`{"job_id":"j1","run_id":"r1","attempt":2,"limits":{}}`))
+	if !id.Valid() || id.JobID != "j1" || id.Attempt != 2 {
+		t.Fatalf("identity=%+v", id)
+	}
+	// double-envelope shape: identity lives in the inner payload
+	id = ParseJobIdentity([]byte(`{"schema_version":3,"message_type":"judge.job","payload":{"job_id":"j2","run_id":"r2","attempt":1}}`))
+	if !id.Valid() || id.JobID != "j2" {
+		t.Fatalf("identity=%+v", id)
+	}
+	// garbage: no identity anywhere
+	if id := ParseJobIdentity([]byte(`not json`)); id.Valid() {
+		t.Fatal("garbage produced a valid identity")
+	}
+	// missing attempt defaults to 1 so the API still gets an answer
+	id = ParseJobIdentity([]byte(`{"job_id":"j3","run_id":"r3"}`))
+	if !id.Valid() || id.Attempt != 1 {
+		t.Fatalf("identity=%+v", id)
+	}
+}
+
+func TestParseJobIdentityStringPayload(t *testing.T) {
+	// redisMessage re-embeds string payloads verbatim: the inner job arrives
+	// as a JSON string, not an object.
+	body := `{"schema_version":3,"message_type":"judge.job","payload":"{\"job_id\":\"j4\",\"run_id\":\"r4\",\"attempt\":1}"}`
+	id := ParseJobIdentity([]byte(body))
+	if !id.Valid() || id.JobID != "j4" {
+		t.Fatalf("identity=%+v", id)
+	}
+}

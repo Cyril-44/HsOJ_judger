@@ -197,3 +197,20 @@ func TestResultValidateChecksOrderAndTotals(t *testing.T) {
 		t.Fatal("case order was not validated")
 	}
 }
+
+func TestUkeResultValidation(t *testing.T) {
+	result := JobResult{JobID: "j", RunID: "r", Attempt: 1, Verdict: VerdictUnknownError,
+		Message: "malformed job: no tests", CaseCount: 0,
+		StartedAt: time.Unix(1, 0), FinishedAt: time.Unix(2, 0)}
+	if err := result.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	result.CaseCount = 1
+	if err := result.Validate(); err == nil {
+		t.Fatal("uke with case data was accepted")
+	}
+	result.CaseCount, result.Score = 0, 5
+	if err := result.Validate(); err == nil {
+		t.Fatal("uke with nonzero score was accepted")
+	}
+}

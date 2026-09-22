@@ -107,3 +107,53 @@ func ParseResult(data []byte) (judge.JobResult, error) {
 	}
 	return result, nil
 }
+
+// JobIdentity is the minimal identity needed to answer an unparseable job.
+type JobIdentity struct {
+	JobID   string
+	RunID   string
+	Attempt int
+}
+
+// Valid reports whether the identity can back a contract-compliant result.
+func (i JobIdentity) Valid() bool {
+	return i.JobID != "" && i.RunID != "" && i.Attempt > 0
+}
+
+// ParseJobIdentity best-effort extracts job_id/run_id/attempt from a message
+// body that failed strict parsing. It tries the body as the job itself and,
+// failing that, an inner payload (double-envelope shape). Callers must treat
+// !Valid as "cannot answer this message".
+func ParseJobIdentity(body []byte) JobIdentity {
+	var probe struct {
+		JobID   string `json:"job_id"`
+		RunID   string `json:"run_id"`
+		Attempt int    `json:"attempt"`
+		Payload json.RawMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return JobIdentity{}
+	}
+	id := JobIdentity{JobID: probe.JobID, RunID: probe.RunID, Attempt: probe.Attempt}
+	if !id.Valid() && len(probe.Payload) > 0 {
+		var inner struct {
+			JobID   string `json:"job_id"`
+			RunID   string `json:"run_id"`
+			Attempt int    `json:"attempt"`
+		}
+		// The payload may be an object or a JSON string wrapping one (the
+		// stream layer re-embeds string payloads verbatim).
+		if err := json.Unmarshal(probe.Payload, &inner); err != nil {
+			var wrapped string
+			if err2 := json.Unmarshal(probe.Payload, &wrapped); err2 == nil {
+				_ = json.Unmarshal([]byte(wrapped), &inner)
+			}
+		}
+		id = JobIdentity{JobID: inner.JobID, RunID: inner.RunID, Attempt: inner.Attempt}
+	}
+	if id.Attempt <= 0 {
+		// Some producers default attempt; a result still needs a positive one.
+		id.Attempt = 1
+	}
+	return id
+}

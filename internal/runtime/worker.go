@@ -110,9 +110,13 @@ func (w *Worker) Process(ctx context.Context, message stream.Message) error {
 		if w.DeadLetter == nil {
 			return fmt.Errorf("malformed message and dead-letter publisher unavailable: %w", err)
 		}
+		reason := "malformed job: " + err.Error()
 		if err := w.publishDeadLetter(ctx, "invalid judge.job envelope", message); err != nil {
 			return fmt.Errorf("dead-letter publish failed: %w", err)
 		}
+		// Answer the API with a terminal unknown-error result when the
+		// payload carries enough identity; the dead letter stays for triage.
+		w.publishUnknownError(ctx, message, reason)
 		if err := w.Consumer.Ack(ctx, message); err != nil {
 			return fmt.Errorf("dead-letter ack failed: %w", err)
 		}
@@ -211,6 +215,45 @@ func (w *Worker) publishResult(ctx context.Context, job judge.Job, result judge.
 		last = errors.New("result was not published")
 	}
 	return last
+}
+
+// publishUnknownError best-effort publishes a terminal "uke" result for a
+// message that could not be parsed. It never blocks acknowledgement: if the
+// payload carries no usable identity the dead letter is the only answer.
+func (w *Worker) publishUnknownError(ctx context.Context, message stream.Message, reason string) {
+	identity := stream.ParseJobIdentity(message.Body)
+	if !identity.Valid() {
+		return
+	}
+	now := time.Now()
+	result := judge.JobResult{
+		JobID: identity.JobID, RunID: identity.RunID, Attempt: identity.Attempt,
+		Verdict: judge.VerdictUnknownError, Message: truncateReason(reason),
+		StartedAt: now, FinishedAt: now,
+	}
+	if err := result.Validate(); err != nil {
+		w.Logger.Error("unknown-error result rejected", "error", err)
+		return
+	}
+	for attempt := 0; attempt < w.PublishRetries; attempt++ {
+		if err := w.Publisher.PublishResult(ctx, judge.MessageTypeJobResult, result); err == nil {
+			w.Logger.Error("published unknown-error result", "job_id", identity.JobID)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
+		}
+	}
+	w.Logger.Error("unknown-error result publish exhausted", "job_id", identity.JobID)
+}
+
+func truncateReason(reason string) string {
+	if len(reason) > 4096 {
+		return reason[:4096]
+	}
+	return reason
 }
 
 func (w *Worker) publishDeadLetter(ctx context.Context, reason string, message stream.Message) error {

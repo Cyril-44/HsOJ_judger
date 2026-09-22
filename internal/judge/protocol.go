@@ -88,6 +88,10 @@ const (
 	VerdictPathEscape         Verdict = "system_error"
 	VerdictInvalidJob         Verdict = "system_error"
 	VerdictUnsupportedProblem Verdict = "system_error"
+	// VerdictUnknownError ("UKE") accompanies a dead letter when the job was
+	// too malformed to grade: the API gets a terminal result immediately
+	// instead of waiting for a submission that will never finish.
+	VerdictUnknownError Verdict = "uke"
 )
 
 var (
@@ -779,6 +783,14 @@ func (r *JobResult) Validate() error {
 	switch r.Verdict {
 	case VerdictAccepted, VerdictWrongAnswer, VerdictTimeLimit, VerdictMemoryLimit,
 		VerdictOutputLimit, VerdictRuntimeError, VerdictCompileError, VerdictSystemError:
+	case VerdictUnknownError:
+		// A UKE result is terminal and carries no case data by construction.
+		if r.CaseCount != 0 || len(r.CaseResults) != 0 {
+			return errors.New("unknown-error result must not carry case results")
+		}
+		if r.Score != 0 {
+			return errors.New("unknown-error result must score zero")
+		}
 	default:
 		return fmt.Errorf("invalid verdict %q", r.Verdict)
 	}

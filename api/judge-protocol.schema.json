@@ -639,7 +639,18 @@
           "$ref": "#/$defs/safe-id"
         },
         "verdict": {
-          "$ref": "#/$defs/case-result/properties/verdict"
+          "enum": [
+            "accepted",
+            "wrong_answer",
+            "time_limit",
+            "memory_limit",
+            "output_limit_exceeded",
+            "runtime_error",
+            "compile_error",
+            "system_error",
+            "uke"
+          ],
+          "description": "uke (unknown error): terminal result published alongside a dead letter when the job was too malformed to grade; carries no case results and score 0."
         },
         "score": {
           "type": "integer",
