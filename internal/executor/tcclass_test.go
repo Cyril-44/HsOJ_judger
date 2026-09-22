@@ -145,3 +145,40 @@ func TestTcClassRejectsOversizedLanguageOptions(t *testing.T) {
 		t.Fatal("oversized language_options was not rejected")
 	}
 }
+
+func TestTcClassCppSeparateTUGrader(t *testing.T) {
+	// API-style grader: independent main, no tc_user_source.inc include.
+	grader := `#include <cstdio>
+class Solution {
+public:
+  int sum(int a, int b);
+};
+int main() {
+  int a, b;
+  if (scanf("%d %d", &a, &b) != 2) return 1;
+  printf("%d\n", Solution().sum(a, b));
+  return 0;
+}
+`
+	b := newJobBuilder(judge.ProblemTcClass, "cpp")
+	b.source([]byte("class Solution {\npublic:\n  int sum(int a, int b) { return a + b; }\n};\n"))
+	b.testCase("case", "5 6\n", "11")
+	b.job.Config.Grader = &judge.FileRef{FileID: b.addFile(judge.FileHarness, []byte(grader))}
+	got := runRequest(t, b.job2(), b.store)
+	if got.Verdict != judge.VerdictAccepted {
+		t.Fatalf("result=%+v case=%+v compile=%q", got, got.CaseResults[0], got.CompileError)
+	}
+}
+
+func TestTcClassMissingSignatureAndGraderIsCompileError(t *testing.T) {
+	b := newJobBuilder(judge.ProblemTcClass, "cpp")
+	b.source([]byte("class Solution {\npublic:\n  int sum(int a, int b) { return a + b; }\n};\n"))
+	b.testCase("case", "1\n2\n", "3")
+	got := runRequest(t, b.job2(), b.store)
+	if got.Verdict != judge.VerdictCompileError {
+		t.Fatalf("verdict=%v (want compile_error)", got.Verdict)
+	}
+	if !strings.Contains(got.CompileError, "grader_signature") {
+		t.Fatalf("compile error: %q", got.CompileError)
+	}
+}

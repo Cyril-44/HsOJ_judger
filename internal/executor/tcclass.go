@@ -39,11 +39,12 @@ func (TcClassExecutor) Execute(ctx context.Context, request Request) judge.JobRe
 	if request.Runner == nil || request.Compiler.Runner == nil {
 		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, "sandbox is not configured"), start, time.Now())
 	}
-	signature, err := parseTcSignature(job.Config.GraderSignature)
-	if job.Config.Grader == nil && err != nil {
-		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, err.Error()), start, time.Now())
+	var signature *tcSignature
+	var signatureErr error
+	if strings.TrimSpace(job.Config.GraderSignature) != "" {
+		signature, signatureErr = parseTcSignature(job.Config.GraderSignature)
 	}
-	build, compileMessage := tcCompile(ctx, request, signature)
+	build, compileMessage := tcCompile(ctx, request, signature, signatureErr)
 	if build == nil {
 		return tcCompileTerminal(job, compileMessage, start)
 	}
@@ -86,7 +87,7 @@ func truncateCompileLog(message string) string {
 
 // tcCompile stages the submission (and optional grader), generates the
 // harness when needed, and compiles everything inside the sandbox.
-func tcCompile(ctx context.Context, request Request, signature *tcSignature) (*tcBuild, string) {
+func tcCompile(ctx context.Context, request Request, signature *tcSignature, signatureErr error) (*tcBuild, string) {
 	job := request.Job
 	spec := sourceByRole(job, judge.RoleMain)
 	if spec == nil {
@@ -109,18 +110,11 @@ func tcCompile(ctx context.Context, request Request, signature *tcSignature) (*t
 
 	var runProgram string
 	var runArgs []string
+	var userKeepInline bool
 	switch job.Language {
 	case "cpp":
 		files := []string{}
 		if job.Config.Grader != nil {
-			// The problem-provided grader owns main() and pulls the submission
-			// in with #include "tc_user_source.inc" (class-inline member
-			// functions never produce linkable symbols, so a two-TU build
-			// cannot work). Graders must reference the solution type after the
-			// include; no class-name probing is needed here.
-			if err := os.WriteFile(filepath.Join(buildDir, "tc_user_source.inc"), source, 0644); err != nil {
-				return nil, "stage submission failed"
-			}
 			graderPath, err := request.Files.Path(ctx, job.Config.Grader.FileID, judge.FileHarness, "grader.cpp")
 			if err != nil {
 				return nil, fetchFailure(err)
@@ -128,8 +122,31 @@ func tcCompile(ctx context.Context, request Request, signature *tcSignature) (*t
 			if err := copyFileSimple(graderPath, filepath.Join(buildDir, "grader.cpp")); err != nil {
 				return nil, "stage grader failed"
 			}
-			files = append(files, "grader.cpp")
+			graderSource, _ := os.ReadFile(graderPath)
+			if strings.Contains(string(graderSource), "tc_user_source.inc") {
+				// Include-style grader: it pulls the submission in itself.
+				if err := os.WriteFile(filepath.Join(buildDir, "tc_user_source.inc"), source, 0644); err != nil {
+					return nil, "stage submission failed"
+				}
+				files = append(files, "grader.cpp")
+			} else {
+				// Independent-main grader: two translation units. The
+				// submission TU needs -fkeep-inline-functions because
+				// class-body member functions are implicitly inline and
+				// would otherwise emit no linkable symbols.
+				if err := os.WriteFile(filepath.Join(buildDir, "user.cpp"), source, 0644); err != nil {
+					return nil, "stage submission failed"
+				}
+				files = append(files, "user.cpp", "grader.cpp")
+				userKeepInline = true
+			}
 		} else {
+			if signature == nil {
+				if signatureErr != nil {
+					return nil, signatureErr.Error()
+				}
+				return nil, "tc_class requires config.grader_signature when no grader file is provided"
+			}
 			name := tcClassName(string(source), cppClassNamePattern)
 			if name == "" {
 				return nil, "cannot find a class declaration in the submission"
@@ -143,7 +160,11 @@ func tcCompile(ctx context.Context, request Request, signature *tcSignature) (*t
 			}
 			files = append(files, "tc_main.cpp")
 		}
-		args := append([]string{"/usr/bin/g++", "-std=" + tcCppStd(job.LanguageVersion), "-O2", "-pipe", "-w", "-I.", "-o", "program"}, files...)
+		args := append([]string{"/usr/bin/g++", "-std=" + tcCppStd(job.LanguageVersion), "-O2", "-pipe", "-w", "-I."}, files...)
+		if userKeepInline {
+			args = append(args, "-fkeep-inline-functions")
+		}
+		args = append(args, "-o", "program")
 		// After the sources: g++ linker options such as -lfoo are order-sensitive.
 		args = append(args, tcExtraArgs(job)...)
 		if message := tcSandboxCompile(ctx, request, buildDir, args); message != "" {
@@ -152,6 +173,9 @@ func tcCompile(ctx context.Context, request Request, signature *tcSignature) (*t
 		runProgram = filepath.Join(buildDir, "program")
 
 	case "java":
+		if job.Config.Grader == nil && signature == nil {
+			return nil, "tc_class requires config.grader_signature when no grader file is provided"
+		}
 		name := tcClassName(string(source), javaClassNamePattern)
 		if name == "" {
 			return nil, "cannot find a class declaration in the submission"
@@ -199,6 +223,9 @@ func tcCompile(ctx context.Context, request Request, signature *tcSignature) (*t
 		runArgs = append([]string{"-cp", buildDir}, entry)
 
 	case "pascal":
+		if job.Config.Grader == nil && signature == nil {
+			return nil, "tc_class requires config.grader_signature when no grader file is provided"
+		}
 		unit := pascalUnitPattern.FindStringSubmatch(string(source))
 		if unit == nil {
 			return nil, "pascal submissions must declare a unit"

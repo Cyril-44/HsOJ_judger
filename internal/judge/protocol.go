@@ -616,9 +616,9 @@ func (j Job) validateByProblem() error {
 		if !validTcClassLanguage(j.Language) {
 			return fmt.Errorf("unsupported tc_class language %q", j.Language)
 		}
-		if j.Config.Grader == nil && strings.TrimSpace(j.Config.GraderSignature) == "" {
-			return errors.New("tc_class without a grader file requires config.grader_signature")
-		}
+		// A missing grader AND signature is reported by the executor as a
+		// compile error so the IDE gets actionable feedback instead of a
+		// bare invalid-job rejection.
 	case ProblemCommunication:
 		if strings.TrimSpace(j.Language) == "" {
 			return errors.New("language is required")
