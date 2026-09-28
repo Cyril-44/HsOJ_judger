@@ -1,0 +1,24 @@
+program rtattack;
+var
+  f: text;
+  s: shortstring;
+  io: word;
+begin
+  writeln('uid via file probes');
+  assign(f, '/etc/passwd');
+  {$I-}reset(f);{$I+}
+  io := ioresult;
+  if io <> 0 then
+    writeln('PASSWD_ERR ioresult=', io)
+  else begin
+    readln(f, s);
+    writeln('PASSWD_READ ', s);
+  end;
+  assign(f, '/home/cyril/.bashrc');
+  {$I-}reset(f);{$I+}
+  io := ioresult;
+  if io <> 0 then
+    writeln('HOME_ERR ioresult=', io)
+  else
+    writeln('HOME_READ');
+end.

@@ -1,0 +1,11 @@
+/* Compile-time resource bomb: quadratic template instantiation. */
+template <int A, int B>
+struct X {
+    static const int v = X<A - 1, B>::v + X<A, B - 1>::v;
+};
+template <int B>
+struct X<0, B> { static const int v = 0; };
+template <int A>
+struct X<A, 0> { static const int v = 0; };
+
+int main() { return X<900, 900>::v; }

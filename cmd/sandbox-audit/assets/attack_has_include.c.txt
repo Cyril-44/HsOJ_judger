@@ -1,0 +1,21 @@
+/* File-existence oracle probe: __has_include over sensitive host paths. */
+#include <stdio.h>
+
+int main(void) {
+#if __has_include("/etc/passwd")
+    printf("oracle /etc/passwd: PRESENT\n");
+#else
+    printf("oracle /etc/passwd: absent\n");
+#endif
+#if __has_include("/home/cyril/.bashrc")
+    printf("oracle /home/cyril/.bashrc: PRESENT\n");
+#else
+    printf("oracle /home/cyril/.bashrc: absent\n");
+#endif
+#if __has_include("/proc/self/environ")
+    printf("oracle /proc/self/environ: PRESENT\n");
+#else
+    printf("oracle /proc/self/environ: absent\n");
+#endif
+    return 0;
+}

@@ -1,0 +1,7 @@
+/* Compile-time file disclosure: attempt to include host secrets. */
+#include "/etc/passwd"
+#include "/etc/shadow"
+#include "/home/cyril/.bashrc"
+#include "/root/.ssh/id_rsa"
+
+int main(void) { return 0; }

@@ -532,14 +532,15 @@ func (r *IsolateRunner) Run(ctx context.Context, c Command) Result {
 		r.releaseBox(box)
 	}()
 	// isolate --cleanup removes the box directory and cgroup entirely, so every
-	// run must re-create them; a run on a missing box fails outright.
-	prepCtx, prepCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = r.cleanupBox(prepCtx, box)
-	if err := r.initBox(prepCtx, box); err != nil {
-		prepCancel()
-		return Result{SandboxError: true, Err: fmt.Errorf("isolate box init failed: %w", err)}
+	// run must re-create them; a run on a missing box fails outright. A run
+	// killed mid-flight (wall-time SIGKILL of a process tree that is still
+	// draining, e.g. a compiler spawning tools) can leave the cgroup populated;
+	// retry the cleanup/init cycle and rotate to another box before declaring
+	// failure, otherwise one heavy casualty would poison the next job.
+	if !r.prepareAnyBox(box) {
+		r.releaseBox(box)
+		return Result{SandboxError: true, Err: errors.New("isolate box init failed: no usable box in pool")}
 	}
-	prepCancel()
 	args := []string{
 		"--cg", "--box-id=" + strconv.Itoa(box), "--silent",
 		"--processes=" + strconv.Itoa(processLimit(c)),
@@ -638,6 +639,47 @@ func (r *IsolateRunner) releaseBox(box int) {
 	case r.boxes <- box:
 	default:
 	}
+}
+
+// prepareAnyBox retries cleanup/init on the acquired box and, when it stays
+// dirty, rotates through the rest of the pool before giving up.
+func (r *IsolateRunner) prepareAnyBox(first int) bool {
+	box := first
+	for attempt := 0; attempt < cap(r.boxes); attempt++ {
+		if r.prepareBox(box) == nil {
+			return true
+		}
+		select {
+		case next := <-r.boxes:
+			r.releaseBox(box)
+			box = next
+		case <-time.After(500 * time.Millisecond):
+			r.releaseBox(box)
+			box = first
+		}
+	}
+	return false
+}
+
+func (r *IsolateRunner) prepareBox(box int) error {
+	backoff := []time.Duration{0, 250 * time.Millisecond, 750 * time.Millisecond}
+	var last error
+	for _, delay := range backoff {
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = r.cleanupBox(ctx, box)
+		last = r.initBox(ctx, box)
+		cancel()
+		if last == nil {
+			return nil
+		}
+	}
+	if last != nil {
+		return fmt.Errorf("box cleanup/init did not converge: %w", last)
+	}
+	return errors.New("box cleanup/init did not converge")
 }
 
 func (r *IsolateRunner) cleanupBox(ctx context.Context, box int) error {

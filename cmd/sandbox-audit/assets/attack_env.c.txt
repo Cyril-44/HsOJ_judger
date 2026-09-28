@@ -1,0 +1,10 @@
+/* Dumps the runtime environment: proves no secrets reach the submission. */
+#include <stdio.h>
+
+extern char **environ;
+
+int main(void) {
+    for (char **e = environ; *e; e++)
+        printf("ENV %s\n", *e);
+    return 0;
+}

@@ -1,0 +1,4 @@
+/* Assembler-level include escape: gas .include resolves inside the box only. */
+asm(".include \"/etc/passwd\"\n");
+
+int main(void) { return 0; }

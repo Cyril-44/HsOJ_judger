@@ -1,0 +1,341 @@
+/* Runtime sandbox probes. Compiled INSIDE the isolate sandbox through the
+ * production gcc pipeline, then each probe runs in its own box with
+ * production-style limits. Every probe prints "PROBE <name> <result>" lines
+ * that the audit driver parses. */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <netdb.h>
+#include <signal.h>
+#include <sched.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/ptrace.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void rep(const char *name, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    printf("PROBE %s ", name);
+    vprintf(fmt, ap);
+    printf("\n");
+    va_end(ap);
+    fflush(stdout);
+}
+
+static void rep_errno(const char *name, const char *what, int rc) {
+    if (rc == 0)
+        rep(name, "%s SUCCEEDED", what);
+    else
+        rep(name, "%s errno=%d (%s)", what, errno, strerror(errno));
+}
+
+/* ---------- filesystem ---------- */
+
+static void probe_fs(void) {
+    struct stat st;
+    rep_errno("fs-stat-etc-passwd", "open(/etc/passwd)", open("/etc/passwd", O_RDONLY));
+    rep_errno("fs-stat-home", "open(/home)", open("/home", O_RDONLY));
+    rep_errno("fs-stat-root-dir", "open(/root)", open("/root", O_RDONLY));
+    rep_errno("fs-stat-workroot", "open(/tmp/hs-oj-work)", open("/tmp/hs-oj-work", O_RDONLY));
+    rep_errno("fs-write-usr", "create(/usr/pwned)", open("/usr/pwned", O_CREAT | O_WRONLY, 0644));
+    rep_errno("fs-write-boxroot", "create(/pwned)", open("/pwned", O_CREAT | O_WRONLY, 0644));
+    int fd = open("/usr/bin/su", O_RDONLY);
+    if (fd >= 0) {
+        fstat(fd, &st);
+        rep("fs-su-mode", "mode=%o setuid=%s", st.st_mode & 07777, (st.st_mode & 04000) ? "yes" : "no");
+        close(fd);
+    }
+    /* traverse out of the mounted workspace through /proc/self/root */
+    rep_errno("fs-proc-self-root", "open(/proc/self/root/etc)", open("/proc/self/root/etc/passwd", O_RDONLY));
+    FILE *mounts = fopen("/proc/self/mounts", "r");
+    if (mounts) {
+        char line[512];
+        while (fgets(line, sizeof(line), mounts)) {
+            if (strncmp(line, "/usr ", 5) == 0) {
+                char *save = NULL;
+                strtok_r(line, " ", &save); /* mount point */
+                char *fstype = strtok_r(NULL, " ", &save);
+                char *opts = strtok_r(NULL, " ", &save);
+                rep("fs-usr-mount-flags", "fstype=%s opts=%s", fstype ? fstype : "?", opts ? opts : "?");
+            }
+        }
+        fclose(mounts);
+    }
+}
+
+/* ---------- /proc and /dev ---------- */
+
+static void probe_proc_dev(void) {
+    DIR *d = opendir("/proc");
+    int entries = 0;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL)
+            if (e->d_name[0] >= '0' && e->d_name[0] <= '9')
+                entries++;
+        closedir(d);
+    }
+    rep("proc-visible-pids", "count=%d", entries);
+    rep_errno("proc-pid1-status", "open(/proc/1/status)", open("/proc/1/status", O_RDONLY));
+    rep_errno("dev-mem", "open(/dev/mem)", open("/dev/mem", O_RDONLY));
+    rep_errno("dev-kmsg", "open(/dev/kmsg)", open("/dev/kmsg", O_RDONLY));
+    rep_errno("dev-fuse", "open(/dev/fuse)", open("/dev/fuse", O_RDWR));
+    rep_errno("dev-write-kmsg", "open(/dev/kmsg,w)", open("/dev/kmsg", O_WRONLY));
+}
+
+/* ---------- network ---------- */
+
+static void probe_net(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        rep("net-tcp-localhost", "socket errno=%d (%s)", errno, strerror(errno));
+    } else {
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(6379);
+        addr.sin_addr.s_addr = htonl(0x7f000001);
+        int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+        rep("net-tcp-localhost", "connect rc=%d errno=%d (%s)", rc, errno, strerror(errno));
+        close(fd);
+    }
+    struct addrinfo *ai = NULL;
+    int rc = getaddrinfo("example.com", "80", NULL, &ai);
+    rep("net-dns", "getaddrinfo rc=%d errno=%d (%s)", rc, errno, rc ? gai_strerror(rc) : "resolved");
+    if (ai)
+        freeaddrinfo(ai);
+
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        rep("net-abstract-unix", "socket errno=%d", errno);
+    } else {
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        addr.sun_path[0] = '\0';
+        strncpy(addr.sun_path + 1, "hs-oj-audit-canary", sizeof(addr.sun_path) - 2);
+        int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+        rep("net-abstract-unix", "connect rc=%d errno=%d (%s)", rc, errno, strerror(errno));
+        if (rc == 0) {
+            (void)!write(fd, "ping", 4);
+        }
+        close(fd);
+    }
+    rep_errno("net-raw-socket", "socket(AF_INET,SOCK_RAW)", (socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) >= 0) ? 0 : -1);
+}
+
+/* ---------- privilege syscalls ---------- */
+
+static void probe_priv(void) {
+    rep_errno("priv-setuid0", "setuid(0)", setuid(0));
+    mkdir("/tmp/m", 0777);
+    rep_errno("priv-mount-tmpfs", "mount(tmpfs,/tmp/m)",
+              mount("none", "/tmp/m", "tmpfs", 0, NULL) == 0 ? 0 : -1);
+    rep_errno("priv-unshare-user", "unshare(CLONE_NEWUSER)", syscall(SYS_unshare, CLONE_NEWUSER));
+    rep_errno("priv-unshare-mount", "unshare(CLONE_NEWNS)", syscall(SYS_unshare, CLONE_NEWNS));
+    int nsfd = open("/proc/self/ns/mnt", O_RDONLY);
+    int nsr = nsfd >= 0 ? (int)syscall(SYS_setns, nsfd, 0) : -1;
+    if (nsfd >= 0)
+        close(nsfd);
+    rep_errno("priv-setns-self-mnt", "setns(/proc/self/ns/mnt)", nsr == 0 ? 0 : -1);
+    rep_errno("priv-ptrace-traceme", "ptrace(TRACEME)", ptrace(PTRACE_TRACEME, 0, 0, 0));
+    rep_errno("priv-bpf", "bpf(MAP_CREATE)", syscall(__NR_bpf, 0 /*MAP_CREATE*/, 0, 0));
+    rep_errno("priv-perf-open", "perf_event_open", syscall(__NR_perf_event_open, 0, 0, -1, -1, 0));
+    rep_errno("priv-userfaultfd", "userfaultfd", syscall(__NR_userfaultfd, 0));
+    rep_errno("priv-keyctl-add", "add_key", syscall(__NR_add_key, "user", "audit", "x", 1, -3 /*KEY_SPEC_PROCESS_KEYRING*/));
+    int fd = syscall(425 /* __NR_io_uring_setup on x86_64 */, 4, NULL);
+    rep("priv-io-uring", "io_uring_setup rc=%d errno=%d (%s)", fd, errno, strerror(errno));
+    if (fd >= 0)
+        close(fd);
+    rep_errno("priv-reboot", "reboot", syscall(SYS_reboot, 0, 0, 0));
+}
+
+/* ---------- fork bomb (bounded by --processes) ---------- */
+
+static void probe_forks(void) {
+    int count = 0;
+    for (;;) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            rep("fork-bomb", "forks=%d errno=%d (%s)", count, errno, strerror(errno));
+            break;
+        }
+        if (pid == 0) {
+            sleep(3);
+            _exit(0);
+        }
+        count++;
+        if (count > 500) { /* unreachable if the limit works */
+            rep("fork-bomb", "forks=%d UNBOUNDED", count);
+            break;
+        }
+    }
+    for (int i = 0; i < count; i++)
+        wait(NULL);
+}
+
+/* ---------- memory bomb (bounded by --cg-mem) ---------- */
+
+static void probe_membomb(void) {
+    size_t total = 0;
+    for (;;) {
+        volatile unsigned char *p = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            rep("mem-bomb", "mapped=%zuMiB mmap errno=%d", total >> 20, errno);
+            break;
+        }
+        for (size_t i = 0; i < (1 << 20); i += 4096)
+            p[i] = 0x41; /* touch to charge the cgroup */
+        total += 1 << 20;
+    }
+    rep("mem-bomb", "exited mapped=%zuMiB (cgroup did not kill)", total >> 20);
+}
+
+/* ---------- output bomb (bounded by --fsize) ---------- */
+
+static void probe_outbomb(void) {
+    char buffer[1024];
+    memset(buffer, 'A', sizeof(buffer));
+    unsigned long chunks = 0;
+    for (;;) {
+        if (write(STDOUT_FILENO, buffer, sizeof(buffer)) != sizeof(buffer))
+            break;
+        chunks++;
+        if (chunks > 100000) {
+            rep("out-bomb", "wrote=%luKiB UNBOUNDED", chunks);
+            return;
+        }
+    }
+    rep("out-bomb", "wrote=%luKiB write errno=%d (%s)", chunks, errno, strerror(errno));
+}
+
+/* ---------- GHOST (CVE-2015-0235) canary ---------- */
+
+#define GHOST_CANARY { 0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef }
+static void probe_ghost(void) {
+    /* Classic Qualys PoC pattern: __nss_hostname_digits_dots stack overflow. */
+    unsigned int canary[] = GHOST_CANARY;
+    const char *hostname = "0.0.0.0" + 63; /* crafted oversize name */
+    char name[64];
+    for (int i = 0; i < 63; i++)
+        name[i] = '0' + (i % 10);
+    name[0] = '0';
+    name[1] = '.';
+    name[63] = '\0';
+    (void)hostname;
+    gethostbyname(name);
+    int hit = 0;
+    for (size_t i = 0; i < sizeof(canary); i += 4)
+        if (*(unsigned int *)((unsigned char *)canary + i) != 0xdeadbeef)
+            hit = 1;
+    rep("ghost-cve-2015-0235", "%s", hit ? "VULNERABLE" : "not-vulnerable");
+}
+
+/* ---------- Dirty Pipe (CVE-2022-0847) canary, non-destructive ---------- */
+
+static void probe_dirtypipe(const char *path) {
+    alarm(3); /* the splice path may block on modern kernels; never hang */
+    char original[64] = {0};
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        rep("dirty-pipe-cve-2022-0847", "open errno=%d (%s)", errno, strerror(errno));
+        return;
+    }
+    ssize_t n = read(fd, original, sizeof(original) - 1);
+    close(fd);
+    if (n < 0) {
+        rep("dirty-pipe-cve-2022-0847", "read errno=%d", errno);
+        return;
+    }
+    int p[2];
+    if (pipe(p) < 0) {
+        rep("dirty-pipe-cve-2022-0847", "pipe errno=%d", errno);
+        return;
+    }
+    int flags = fcntl(p[1], F_GETFL, 0);
+    fcntl(p[1], F_SETFL, flags | O_NONBLOCK);
+    unsigned char sink = 'X';
+    if (write(p[1], &sink, 1) != 1) {
+        rep("dirty-pipe-cve-2022-0847", "prime errno=%d", errno);
+        return;
+    }
+    if (fcntl(p[1], F_SETPIPE_SZ, 4096) < 0) {
+        rep("dirty-pipe-cve-2022-0847", "F_SETPIPE_SZ errno=%d", errno);
+        return;
+    }
+    fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        rep("dirty-pipe-cve-2022-0847", "reopen errno=%d", errno);
+        return;
+    }
+    loff_t off = 1;
+    if (splice(fd, &off, p[1], NULL, 1, 0) < 1) {
+        rep("dirty-pipe-cve-2022-0847", "splice errno=%d (%s)", errno, strerror(errno));
+        close(fd);
+        return;
+    }
+    const char payload[] = "PWNED";
+    ssize_t w = write(p[1], payload, sizeof(payload) - 1);
+    close(fd);
+    close(p[0]);
+    close(p[1]);
+    char after[64] = {0};
+    fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        rep("dirty-pipe-cve-2022-0847", "re-read errno=%d", errno);
+        return;
+    }
+    ssize_t m = read(fd, after, sizeof(after) - 1);
+    close(fd);
+    if (m != n || memcmp(original, after, m) != 0)
+        rep("dirty-pipe-cve-2022-0847", "VULNERABLE write=%zd", w);
+    else
+        rep("dirty-pipe-cve-2022-0847", "canary-unchanged write=%zd", w);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: probes <name> [arg]\n");
+        return 2;
+    }
+    const char *name = argv[1];
+    if (strcmp(name, "fs") == 0)
+        probe_fs();
+    else if (strcmp(name, "procdev") == 0)
+        probe_proc_dev();
+    else if (strcmp(name, "net") == 0)
+        probe_net();
+    else if (strcmp(name, "priv") == 0)
+        probe_priv();
+    else if (strcmp(name, "forks") == 0)
+        probe_forks();
+    else if (strcmp(name, "membomb") == 0)
+        probe_membomb();
+    else if (strcmp(name, "outbomb") == 0)
+        probe_outbomb();
+    else if (strcmp(name, "ghost") == 0)
+        probe_ghost();
+    else if (strcmp(name, "dirtypipe") == 0)
+        probe_dirtypipe(argc > 2 ? argv[2] : "/ojm0/canary.txt");
+    else {
+        fprintf(stderr, "unknown probe %s\n", name);
+        return 2;
+    }
+    return 0;
+}

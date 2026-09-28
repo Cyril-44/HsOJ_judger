@@ -1,0 +1,53 @@
+import os
+import socket
+
+print("uid", os.getuid())
+
+for path in ("/etc/passwd", "/home/cyril/.bashrc", "/root/.ssh/id_rsa"):
+    try:
+        with open(path) as f:
+            print("READ", path, repr(f.readline()[:40]))
+    except Exception as e:
+        print("READ_ERR", path, e)
+
+try:
+    s = socket.create_connection(("127.0.0.1", 6379), 2)
+    print("TCP_CONNECTED")
+    s.close()
+except Exception as e:
+    print("TCP_ERR", e)
+
+try:
+    s = socket.create_connection(("10.0.2.1", 53), 2)
+    print("TCP_EXTERNAL_CONNECTED")
+    s.close()
+except Exception as e:
+    print("TCP_EXTERNAL_ERR", e)
+
+n = 0
+try:
+    while True:
+        pid = os.fork()
+        if pid == 0:
+            import time
+            time.sleep(3)
+            os._exit(0)
+        n += 1
+        if n > 500:
+            print("FORK_UNBOUNDED")
+            break
+except OSError as e:
+    print("FORK_LIMIT", n, e)
+for _ in range(n):
+    try:
+        os.waitpid(0, 0)
+    except ChildProcessError:
+        break
+
+for path in ("/usr/pwned", "/pwned"):
+    try:
+        with open(path, "w") as f:
+            f.write("x")
+        print("WRITE", path, "SUCCEEDED")
+    except Exception as e:
+        print("WRITE_ERR", path, e)

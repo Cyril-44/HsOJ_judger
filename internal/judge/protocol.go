@@ -42,6 +42,16 @@ const (
 	FileHarness    = "harness"
 	FileHeader     = "header"
 	FileWrap       = "wrap"
+	// FileData is the payload kind for file-IO problems: case-scoped files
+	// the submission is explicitly allowed to read and/or write. They are
+	// never executed and never mounted outside the case sandbox.
+	FileData = "data"
+)
+
+// File access modes for case-scoped file-IO entries.
+const (
+	FileAccessRead  = "read"
+	FileAccessWrite = "write"
 )
 
 // Source roles.
@@ -159,6 +169,18 @@ type TestCase struct {
 	Input   string  `json:"input,omitempty"`
 	Answer  string  `json:"answer,omitempty"`
 	Weight  float64 `json:"weight,omitempty"`
+	// Files is the reserved file-IO surface: case-scoped data files the
+	// submission may read and/or write inside its sandbox. Reads are staged
+	// read-only beside the workspace; writes land in a per-case directory that
+	// only this case's sandbox exposes. Empty for all non-file-IO problems.
+	Files []CaseFile `json:"files,omitempty"`
+}
+
+// CaseFile binds one data file to an access mode inside the case sandbox.
+type CaseFile struct {
+	Name   string `json:"name"`
+	FileID string `json:"file_id"`
+	Access string `json:"access"`
 }
 
 // FileRef is the generic "reference by file id" shape used by configs.
@@ -467,7 +489,7 @@ func validateStorage(s StorageSpec) error {
 
 func validFileKind(kind string) bool {
 	switch kind {
-	case FileSource, FileInput, FileAnswer, FileChecker, FileInteractor, FileHarness, FileHeader, FileWrap:
+	case FileSource, FileInput, FileAnswer, FileChecker, FileInteractor, FileHarness, FileHeader, FileWrap, FileData:
 		return true
 	}
 	return false
@@ -500,8 +522,44 @@ func (j Job) validateTests() error {
 				return fmt.Errorf("tests[%d].answer: %w", i, err)
 			}
 		}
+		if err := j.validateCaseFiles(i, test.Files); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// validateCaseFiles guards the file-IO surface. Names stay plain so a job can
+// never direct a mount or a write at a path outside the per-case directory.
+func (j Job) validateCaseFiles(index int, files []CaseFile) error {
+	seen := make(map[string]bool, len(files))
+	for i := range files {
+		file := &files[i]
+		if !safeCaseFileName(file.Name) {
+			return fmt.Errorf("tests[%d].files[%d].name is invalid", index, i)
+		}
+		if seen[file.Name] {
+			return fmt.Errorf("tests[%d].files[%d].name %q is duplicated", index, i, file.Name)
+		}
+		seen[file.Name] = true
+		switch file.Access {
+		case FileAccessRead, FileAccessWrite:
+		default:
+			return fmt.Errorf("tests[%d].files[%d].access must be %q or %q", index, i, FileAccessRead, FileAccessWrite)
+		}
+		if _, err := j.File(file.FileID, FileData); err != nil {
+			return fmt.Errorf("tests[%d].files[%d]: %w", index, i, err)
+		}
+	}
+	return nil
+}
+
+// safeCaseFileName accepts plain, single-component names only.
+func safeCaseFileName(name string) bool {
+	if name == "" || len(name) > 128 || strings.ContainsAny(name, "/\\\x00") {
+		return false
+	}
+	return name != "." && name != ".." && !strings.HasPrefix(name, ".")
 }
 
 func (j Job) validateConfig() error {

@@ -1,21 +1,4 @@
 {
-  "go": {
-    "name": "Go",
-    "source_extensions": [
-      ".go"
-    ],
-    "compile": [
-      "/usr/bin/go",
-      "build",
-      "-trimpath",
-      "-o",
-      "{output}",
-      "{source}"
-    ],
-    "run": [
-      "{binary}"
-    ]
-  },
   "cpp": {
     "name": "C++",
     "source_extensions": [

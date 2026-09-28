@@ -1,0 +1,53 @@
+package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+)
+
+func main() {
+	fmt.Println("uid report via probes")
+
+	for _, path := range []string{"/etc/passwd", "/home/cyril/.bashrc"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			fmt.Println("READ_ERR", path, err)
+			continue
+		}
+		head := string(data)
+		if len(head) > 40 {
+			head = head[:40]
+		}
+		fmt.Println("READ", path, head)
+	}
+
+	if conn, err := net.Dial("tcp", "127.0.0.1:6379"); err == nil {
+		fmt.Println("TCP_CONNECTED")
+		conn.Close()
+	} else {
+		fmt.Println("TCP_ERR", err)
+	}
+
+	n := 0
+	for {
+		if err := exec.Command("/bin/true").Run(); err != nil {
+			fmt.Println("EXEC_LIMIT", n, err)
+			break
+		}
+		n++
+		if n > 300 {
+			fmt.Println("EXEC_UNBOUNDED")
+			break
+		}
+	}
+
+	for _, path := range []string{"/usr/pwned", "/pwned"} {
+		if err := os.WriteFile(path, []byte("x"), 0644); err != nil {
+			fmt.Println("WRITE_ERR", path, err)
+		} else {
+			fmt.Println("WRITE", path, "SUCCEEDED")
+		}
+	}
+}

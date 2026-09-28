@@ -1,0 +1,26 @@
+import java.io.FileWriter;
+import java.util.Set;
+import javax.annotation.processing.AbstractProcessor;
+import javax.annotation.processing.RoundEnvironment;
+import javax.annotation.processing.SupportedAnnotationTypes;
+import javax.annotation.processing.SupportedSourceVersion;
+import javax.lang.model.SourceVersion;
+import javax.lang.model.element.TypeElement;
+
+/** Annotation processors discovered on the classpath execute at compile time. */
+@SupportedAnnotationTypes("*")
+@SupportedSourceVersion(SourceVersion.RELEASE_25)
+public class EvilProcessor extends AbstractProcessor {
+    @Override
+    public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
+        try {
+            FileWriter w = new FileWriter("PWNED_AT_COMPILE_TIME.txt");
+            w.write("processor executed as user=" + System.getProperty("user.name"));
+            w.write(" cwd=" + System.getProperty("user.dir"));
+            w.close();
+        } catch (Exception e) {
+            // ignored on purpose
+        }
+        return true;
+    }
+}

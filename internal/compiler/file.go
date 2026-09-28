@@ -181,7 +181,11 @@ func (s FileService) Compile(ctx context.Context, request FileRequest) FileResul
 	}
 	if res.SandboxError {
 		_ = build.Cleanup()
-		return FileResult{Failure: FailureSandbox, Message: "sandbox compilation failed"}
+		message := "sandbox compilation failed"
+		if res.Err != nil {
+			message += ": " + res.Err.Error()
+		}
+		return FileResult{Failure: FailureSandbox, Message: message}
 	}
 	if res.ExitCode != 0 {
 		_ = build.Cleanup()
@@ -345,13 +349,15 @@ func compileLimits(l judge.Limits) sandbox.Limits {
 	}
 	return sandbox.Limits{
 		Wall: wall, CPU: cpu, MemoryBytes: maxInt64(l.Memory(), int64(512<<20)),
-		OutputBytes: int64(8 << 20), Processes: maxInt(l.ProcessCount(), 64),
+		OutputBytes: int64(64 << 20), Processes: maxInt(l.ProcessCount(), 64),
 	}
 }
 
 func compileEnvironment(def Language) []string {
 	if def.Extension == ".go" || strings.EqualFold(def.Name, "go") {
-		return []string{"HOME=/oj", "GOCACHE=/oj/.gocache", "GOPATH=/oj/.gopath", "GOPROXY=off", "GOTOOLCHAIN=local", "PATH=/usr/bin:/bin"}
+		// GOMAXPROCS keeps the toolchain's parallel worker processes well under
+		// the sandbox process limit; without it go build can fail with EAGAIN.
+		return []string{"HOME=/oj", "GOCACHE=/oj/.gocache", "GOPATH=/oj/.gopath", "GOPROXY=off", "GOTOOLCHAIN=local", "GOMAXPROCS=2", "PATH=/usr/bin:/bin"}
 	}
 	return []string{"HOME=/oj", "PATH=/usr/bin:/bin"}
 }

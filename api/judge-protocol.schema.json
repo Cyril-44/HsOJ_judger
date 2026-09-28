@@ -97,7 +97,8 @@
         "interactor",
         "harness",
         "header",
-        "wrap"
+        "wrap",
+        "data"
       ]
     },
     "file-entry": {
@@ -221,6 +222,13 @@
           "type": "number",
           "minimum": 0,
           "maximum": 1000000
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case-file"
+          },
+          "description": "Optional per-case data files for file-IO problems. Read files are staged read-only; write files land in a per-case writable directory."
         }
       }
     },
@@ -696,6 +704,31 @@
           "maxLength": 64
         }
       }
+    },
+    "case-file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "file_id",
+        "access"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "file_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "access": {
+          "enum": [
+            "read",
+            "write"
+          ]
+        }
+      },
+      "description": "Reserved file-IO surface: a case-scoped data file the submission may read or write inside its sandbox."
     }
   }
 }

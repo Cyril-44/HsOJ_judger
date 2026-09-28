@@ -12,12 +12,11 @@ type Language struct {
 	Interpreted bool
 }
 
+// Go is intentionally absent: the go toolchain requires flock(2) for go.mod
+// and build-cache locks, and this host's kernel returns ENOSYS for flock
+// inside the isolate box, so every in-sandbox go build fails. Re-add only
+// after host-level verification (cmd/sandbox-audit go-in-sandbox probe).
 var DefaultLanguages = map[string]Language{
-	"go": {
-		Name: "Go", Extension: ".go",
-		Compile: []string{"/usr/local/bin/go", "build", "-trimpath", "-o", "{output}", "{source}"},
-		Run:     []string{"{binary}"},
-	},
 	"cpp": {
 		Name: "C++", Extension: ".cpp",
 		Compile: []string{"/usr/bin/g++", "-std=c++17", "-O2", "-pipe", "-o", "{output}", "{source}"},

@@ -1,0 +1,11 @@
+/** Any annotated compilation unit triggers the discovered processor. */
+public class Victim {
+    @Deprecated
+    public String probe() {
+        return "victim";
+    }
+
+    public static void main(String[] args) {
+        System.out.println(new Victim().probe());
+    }
+}
