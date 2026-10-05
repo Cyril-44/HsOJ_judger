@@ -42,16 +42,6 @@ const (
 	FileHarness    = "harness"
 	FileHeader     = "header"
 	FileWrap       = "wrap"
-	// FileData is the payload kind for file-IO problems: case-scoped files
-	// the submission is explicitly allowed to read and/or write. They are
-	// never executed and never mounted outside the case sandbox.
-	FileData = "data"
-)
-
-// File access modes for case-scoped file-IO entries.
-const (
-	FileAccessRead  = "read"
-	FileAccessWrite = "write"
 )
 
 // Source roles.
@@ -71,6 +61,12 @@ const (
 const (
 	CommunicationDualSource   = "dual_source"
 	CommunicationSingleSource = "single_source"
+)
+
+// Group scoring hints carried on each test.
+const (
+	ScoringSum = "sum"
+	ScoringMin = "min"
 )
 
 const (
@@ -93,11 +89,14 @@ const (
 	VerdictSystemError        Verdict = "system_error"
 	VerdictCheckerFailed      Verdict = "system_error"
 	VerdictCancelled          Verdict = "system_error"
-	VerdictSkippedDependency  Verdict = "wrong_answer"
 	VerdictChecksumMismatch   Verdict = "system_error"
 	VerdictPathEscape         Verdict = "system_error"
 	VerdictInvalidJob         Verdict = "system_error"
 	VerdictUnsupportedProblem Verdict = "system_error"
+	// VerdictSkipped marks cases never executed: a failed dependency group
+	// gates the whole dependent group, and a 0-score case in a "min" group
+	// stops that group's remaining cases.
+	VerdictSkipped Verdict = "skipped"
 	// VerdictUnknownError ("UKE") accompanies a dead letter when the job was
 	// too malformed to grade: the API gets a terminal result immediately
 	// instead of waiting for a submission that will never finish.
@@ -127,9 +126,9 @@ const (
 	// MaxArtifactBytes is the soft cap for inline case artifacts (output/feed).
 	// Executors truncate before publishing; the API persists the full copy.
 	MaxArtifactBytes = 64 << 10
-	MaxFiles          = 1024
-	MaxSources        = 4
-	MaxHeaders        = 64
+	MaxFiles         = 1024
+	MaxSources       = 4
+	MaxHeaders       = 64
 	// MaxLanguageOptions bounds the problem-pinned compiler flag string.
 	MaxLanguageOptions = 256
 )
@@ -156,31 +155,25 @@ type FileEntry struct {
 
 // SourceSpec binds a submission source role to a file-table entry.
 type SourceSpec struct {
-	Role    string `json:"role"`
-	FileID  string `json:"file_id"`
+	Role       string `json:"role"`
+	FileID     string `json:"file_id"`
 	Entrypoint string `json:"entrypoint,omitempty"`
 }
 
 // TestCase references input and answer files by table id. Both are optional;
-// a missing reference is an empty input/answer.
+// a missing reference is an empty input/answer. The tests array arrives in
+// dependency-topological group order; Group is the 1-based group (subtask)
+// ordinal, Scoring is the group aggregation hint ("sum" or "min"), DependsOn
+// lists the group ordinals this group depends on, and Limits optionally
+// overrides the job-level limits with the group's time/memory.
 type TestCase struct {
-	CaseID  string  `json:"case_id"`
-	Group   string  `json:"group,omitempty"`
-	Input   string  `json:"input,omitempty"`
-	Answer  string  `json:"answer,omitempty"`
-	Weight  float64 `json:"weight,omitempty"`
-	// Files is the reserved file-IO surface: case-scoped data files the
-	// submission may read and/or write inside its sandbox. Reads are staged
-	// read-only beside the workspace; writes land in a per-case directory that
-	// only this case's sandbox exposes. Empty for all non-file-IO problems.
-	Files []CaseFile `json:"files,omitempty"`
-}
-
-// CaseFile binds one data file to an access mode inside the case sandbox.
-type CaseFile struct {
-	Name   string `json:"name"`
-	FileID string `json:"file_id"`
-	Access string `json:"access"`
+	CaseID    string  `json:"case_id"`
+	Input     string  `json:"input,omitempty"`
+	Answer    string  `json:"answer,omitempty"`
+	Group     int     `json:"group,omitempty"`
+	Scoring   string  `json:"scoring,omitempty"`
+	DependsOn []int   `json:"depends_on,omitempty"`
+	Limits    *Limits `json:"limits,omitempty"`
 }
 
 // FileRef is the generic "reference by file id" shape used by configs.
@@ -265,27 +258,27 @@ func (l Limits) ProcessCount() int {
 }
 
 type Job struct {
-	JobID        string        `json:"job_id"`
-	SubmissionID string        `json:"submission_id,omitempty"`
-	RunID        string        `json:"run_id"`
-	Attempt      int           `json:"attempt"`
-	ProblemID    string        `json:"problem_id,omitempty"`
-	ProblemType  string        `json:"problem_type"`
-	Language     string        `json:"language,omitempty"`
+	JobID        string `json:"job_id"`
+	SubmissionID string `json:"submission_id,omitempty"`
+	RunID        string `json:"run_id"`
+	Attempt      int    `json:"attempt"`
+	ProblemID    string `json:"problem_id,omitempty"`
+	ProblemType  string `json:"problem_type"`
+	Language     string `json:"language,omitempty"`
 	// LanguageVersion selects compiler std variants where supported
 	// (cpp: 11|14|17|20|23, c: 11|17). Applies to every compiled problem type.
 	LanguageVersion string `json:"language_version,omitempty"`
 	// LanguageOptions carries problem-pinned extra compiler flags (<=256
 	// chars, server-validated charset). The worker splits on whitespace and
 	// appends them to the compiler argv verbatim; never a shell string.
-	LanguageOptions string `json:"language_options,omitempty"`
-	Storage      StorageSpec   `json:"storage"`
-	Files        []FileEntry   `json:"files"`
-	Sources      []SourceSpec  `json:"sources,omitempty"`
-	Tests        []TestCase    `json:"tests"`
-	Limits       Limits        `json:"limits,omitempty"`
-	Config       ProblemConfig `json:"config"`
-	CreatedAt    time.Time     `json:"created_at,omitempty"`
+	LanguageOptions string        `json:"language_options,omitempty"`
+	Storage         StorageSpec   `json:"storage"`
+	Files           []FileEntry   `json:"files"`
+	Sources         []SourceSpec  `json:"sources,omitempty"`
+	Tests           []TestCase    `json:"tests"`
+	Limits          Limits        `json:"limits,omitempty"`
+	Config          ProblemConfig `json:"config"`
+	CreatedAt       time.Time     `json:"created_at,omitempty"`
 }
 
 type CaseResult struct {
@@ -293,10 +286,10 @@ type CaseResult struct {
 	RunID          string  `json:"run_id"`
 	CaseID         string  `json:"case_id"`
 	CaseNo         int     `json:"case_no"`
-	Group          string  `json:"group,omitempty"`
 	Verdict        Verdict `json:"verdict"`
 	Score          int     `json:"score"`
 	TimeMS         int64   `json:"time_ms"`
+	WallTimeMS     int64   `json:"wall_time_ms,omitempty"`
 	MemoryKB       int64   `json:"peak_memory_kb,omitempty"`
 	OutputBytes    int64   `json:"output_bytes,omitempty"`
 	ExitCode       int     `json:"exit_code,omitempty"`
@@ -489,7 +482,7 @@ func validateStorage(s StorageSpec) error {
 
 func validFileKind(kind string) bool {
 	switch kind {
-	case FileSource, FileInput, FileAnswer, FileChecker, FileInteractor, FileHarness, FileHeader, FileWrap, FileData:
+	case FileSource, FileInput, FileAnswer, FileChecker, FileInteractor, FileHarness, FileHeader, FileWrap:
 		return true
 	}
 	return false
@@ -506,11 +499,26 @@ func (j Job) validateTests() error {
 			return fmt.Errorf("duplicate case_id %q", test.CaseID)
 		}
 		seen[test.CaseID] = true
-		if test.Group != "" && !safeID(test.Group) {
-			return fmt.Errorf("tests[%d].group is invalid", i)
+		if test.Group < 0 {
+			return fmt.Errorf("tests[%d].group must be a non-negative ordinal", i)
 		}
-		if test.Weight < 0 || test.Weight > 1_000_000 {
-			return fmt.Errorf("tests[%d].weight is outside the allowed range", i)
+		switch test.Scoring {
+		case "", ScoringSum, ScoringMin:
+		default:
+			return fmt.Errorf("tests[%d].scoring must be %q or %q", i, ScoringSum, ScoringMin)
+		}
+		if len(test.DependsOn) > MaxDependencies {
+			return fmt.Errorf("tests[%d].depends_on must not exceed %d entries", i, MaxDependencies)
+		}
+		for _, dep := range test.DependsOn {
+			if dep <= 0 || dep == test.Group {
+				return fmt.Errorf("tests[%d].depends_on entries must be positive and not self-referencing", i)
+			}
+		}
+		if test.Limits != nil {
+			if err := validateLimits(*test.Limits); err != nil {
+				return fmt.Errorf("tests[%d].limits: %w", i, err)
+			}
 		}
 		if test.Input != "" {
 			if _, err := j.File(test.Input, FileInput); err != nil {
@@ -522,44 +530,8 @@ func (j Job) validateTests() error {
 				return fmt.Errorf("tests[%d].answer: %w", i, err)
 			}
 		}
-		if err := j.validateCaseFiles(i, test.Files); err != nil {
-			return err
-		}
 	}
 	return nil
-}
-
-// validateCaseFiles guards the file-IO surface. Names stay plain so a job can
-// never direct a mount or a write at a path outside the per-case directory.
-func (j Job) validateCaseFiles(index int, files []CaseFile) error {
-	seen := make(map[string]bool, len(files))
-	for i := range files {
-		file := &files[i]
-		if !safeCaseFileName(file.Name) {
-			return fmt.Errorf("tests[%d].files[%d].name is invalid", index, i)
-		}
-		if seen[file.Name] {
-			return fmt.Errorf("tests[%d].files[%d].name %q is duplicated", index, i, file.Name)
-		}
-		seen[file.Name] = true
-		switch file.Access {
-		case FileAccessRead, FileAccessWrite:
-		default:
-			return fmt.Errorf("tests[%d].files[%d].access must be %q or %q", index, i, FileAccessRead, FileAccessWrite)
-		}
-		if _, err := j.File(file.FileID, FileData); err != nil {
-			return fmt.Errorf("tests[%d].files[%d]: %w", index, i, err)
-		}
-	}
-	return nil
-}
-
-// safeCaseFileName accepts plain, single-component names only.
-func safeCaseFileName(name string) bool {
-	if name == "" || len(name) > 128 || strings.ContainsAny(name, "/\\\x00") {
-		return false
-	}
-	return name != "." && name != ".." && !strings.HasPrefix(name, ".")
 }
 
 func (j Job) validateConfig() error {

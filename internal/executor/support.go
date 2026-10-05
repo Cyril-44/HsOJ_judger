@@ -35,7 +35,7 @@ func caseResult(job judge.Job, index int, test judge.TestCase, verdict judge.Ver
 	}
 	return judge.CaseResult{
 		JobID: job.JobID, RunID: job.RunID, CaseID: test.CaseID, CaseNo: index + 1,
-		Group: test.Group, Verdict: verdict, Score: clampScore(score), Message: message,
+		Verdict: verdict, Score: clampScore(score), Message: message,
 	}
 }
 
@@ -52,7 +52,7 @@ func terminalResult(job judge.Job, verdict judge.Verdict, cases []judge.CaseResu
 	total, peak := totals(cases)
 	return judge.JobResult{
 		JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, SubmissionID: job.SubmissionID,
-		ProblemID: job.ProblemID, Verdict: verdict, Score: weightedScore(job, cases), CaseCount: len(cases),
+		ProblemID: job.ProblemID, Verdict: verdict, Score: jobScore(job, cases), CaseCount: len(cases),
 		CaseResults: cases, TotalTimeMS: total, PeakMemoryKB: peak, StartedAt: started, FinishedAt: finished,
 	}
 }
@@ -68,32 +68,33 @@ func totals(cases []judge.CaseResult) (int64, int64) {
 	return total, peak
 }
 
-func weightedScore(job judge.Job, cases []judge.CaseResult) int {
-	if len(cases) == 0 {
+// jobScore reports the worker-side percentage total. The API recomputes the
+// authoritative points from its pinned snapshot; this mirrors it for uniform
+// problems: a sum group earns the mean of its case percentages, a min group
+// the weakest case percentage, weighted by case count.
+func jobScore(job judge.Job, cases []judge.CaseResult) int {
+	if len(cases) == 0 || len(job.Tests) == 0 {
 		return 0
 	}
-	acceptedWeight := make(map[string]float64)
-	totalWeight := make(map[string]float64)
-	for i, item := range cases {
-		group := item.Group
-		if group == "" {
-			group = job.Tests[i].CaseID
-		}
-		weight := job.Tests[i].Weight
-		if weight <= 0 {
-			weight = 1
-		}
-		totalWeight[group] += weight
-		if item.Verdict == judge.VerdictAccepted {
-			acceptedWeight[group] += weight
-		}
-	}
 	var earned, total float64
-	for group, weight := range totalWeight {
-		total += weight
-		if acceptedWeight[group] == weight {
-			earned += weight
+	for _, group := range planGroups(job.Tests) {
+		var sum, worst float64
+		for _, i := range group.indices {
+			percent := float64(cases[i].Score)
+			if cases[i].Verdict != judge.VerdictAccepted {
+				percent = 0
+			}
+			sum += percent
+			if worst == 0 || percent < worst {
+				worst = percent
+			}
 		}
+		factor := sum / float64(len(group.indices))
+		if group.min {
+			factor = worst
+		}
+		earned += factor * float64(len(group.indices)) / 100
+		total += float64(len(group.indices))
 	}
 	if total == 0 {
 		return 0

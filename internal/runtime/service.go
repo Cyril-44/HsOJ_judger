@@ -142,7 +142,7 @@ func emptyCases(job judge.Job, message string) []judge.CaseResult {
 	for i, test := range job.Tests {
 		result[i] = judge.CaseResult{
 			JobID: job.JobID, RunID: job.RunID, CaseID: test.CaseID, CaseNo: i + 1,
-			Group: test.Group, Verdict: judge.VerdictSystemError, Message: message,
+			Verdict: judge.VerdictSystemError, Message: message,
 		}
 	}
 	return result

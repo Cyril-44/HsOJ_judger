@@ -49,13 +49,9 @@ func (OutputOnlyExecutor) Execute(ctx context.Context, request Request) judge.Jo
 		defer plan.build.Cleanup()
 	}
 
-	for i := range job.Tests {
-		results[i] = gradeOutputOnlyCase(ctx, request, plan, i, submissionPath)
-		if results[i].Verdict == judge.VerdictSystemError {
-			markRemainingAfterFatal(job, results, i)
-			break
-		}
-	}
+	results = runGroupedCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
+		return gradeOutputOnlyCase(ctx, request, plan, index, submissionPath)
+	})
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }
 
@@ -76,7 +72,7 @@ func gradeOutputOnlyCase(ctx context.Context, request Request, plan *checkerPlan
 	answerBytes := fileSize(submissionPath)
 	outcome := (checker.Evaluator{Config: plan.config, Runner: request.Runner}).Check(ctx, checker.FileRequest{
 		AnswerPath: answer, ActualPath: submissionPath, WorkDir: caseDir, PrivateDir: caseDir,
-		ExecutablePath: plan.executable, Limits: job.Limits,
+		ExecutablePath: plan.executable, Limits: caseLimits(job, test),
 	})
 	if outcome.Fatal {
 		result.Message = outcome.Message

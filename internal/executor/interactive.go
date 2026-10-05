@@ -51,15 +51,11 @@ func (InteractiveExecutor) Execute(ctx context.Context, request Request) judge.J
 	}
 	defer interactorBuild.Cleanup()
 
-	results := make([]judge.CaseResult, len(job.Tests))
-	stageUser := func(dir string) (string, []string, error) { return stageProgramIn(userBuild, dir) }
-	for i := range job.Tests {
-		results[i] = runInteractiveCase(ctx, request, i, stageUser, interactorBuild.Executable)
-		if results[i].Verdict == judge.VerdictSystemError {
-			markRemainingAfterFatal(job, results, i)
-			break
-		}
-	}
+	results := runGroupedCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
+		return runInteractiveCase(ctx, request, index, func(dir string) (string, []string, error) {
+			return stageProgramIn(userBuild, dir)
+		}, interactorBuild.Executable)
+	})
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }
 
@@ -162,9 +158,10 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 		return base
 	}
 	defer lease.Release()
+	effective := caseLimits(job, test)
 	limits := sandbox.Limits{
-		Wall: job.Limits.Wall(), CPU: job.Limits.CPU(), MemoryBytes: job.Limits.Memory(),
-		OutputBytes: job.Limits.Output(), Processes: job.Limits.ProcessCount(),
+		Wall: effective.Wall(), CPU: effective.CPU(), MemoryBytes: effective.Memory(),
+		OutputBytes: effective.Output(), Processes: effective.ProcessCount(),
 	}
 	specs := []sandbox.ProcessSpec{
 		{
@@ -181,7 +178,7 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 			Stdout: &teeWriter{pipe: judgeToUser.writer, capture: feedFile},
 			Command: sandbox.Command{
 				Program: interactorProgram, Args: interactorArgs, Dir: interactorDir,
-				Limits:  interactorLimits(job),
+				Limits:  interactorLimits(job, test),
 				StderrPath: interactorStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
 				Mounts: []sandbox.Mount{
 					{Host: interactorDir, Container: interactorDir, ReadOnly: true},
@@ -190,7 +187,7 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 			},
 		},
 	}
-	caseCtx, cancel := context.WithTimeout(ctx, job.Limits.Wall())
+	caseCtx, cancel := context.WithTimeout(ctx, effective.Wall())
 	defer cancel()
 	processResults := request.GroupRunner.RunGroup(caseCtx, specs)
 	closePipes()
@@ -244,16 +241,17 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 
 // interactorLimits grant the trusted interactor a fixed generous budget so a
 // heavy interaction is never cut short by the submission's limits.
-func interactorLimits(job judge.Job) sandbox.Limits {
-	wall := job.Limits.Wall()
+func interactorLimits(job judge.Job, test judge.TestCase) sandbox.Limits {
+	limits := caseLimits(job, test)
+	wall := limits.Wall()
 	if wall < 30*time.Second {
 		wall = 30 * time.Second
 	}
-	cpu := job.Limits.CPU()
+	cpu := limits.CPU()
 	if cpu < 15*time.Second {
 		cpu = 15 * time.Second
 	}
-	memory := job.Limits.Memory()
+	memory := limits.Memory()
 	if memory < 512<<20 {
 		memory = 512 << 20
 	}

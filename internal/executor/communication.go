@@ -63,13 +63,9 @@ func (CommunicationExecutor) Execute(ctx context.Context, request Request) judge
 			}
 			return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, reason), start, time.Now())
 		}
-		for i := range job.Tests {
-			results[i] = runInteractiveCase(ctx, request, i, linkedProgramFactory(binary), interactorBuild.Executable)
-			if results[i].Verdict == judge.VerdictSystemError {
-				markRemainingAfterFatal(job, results, i)
-				break
-			}
-		}
+		results = runGroupedCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
+			return runInteractiveCase(ctx, request, index, linkedProgramFactory(binary), interactorBuild.Executable)
+		})
 	case judge.CommunicationDualSource:
 		builds := map[string]*compiler.FileBuild{}
 		for _, role := range []string{judge.RoleMain, judge.RolePartner} {
@@ -84,13 +80,9 @@ func (CommunicationExecutor) Execute(ctx context.Context, request Request) judge
 			defer build.Cleanup()
 			builds[role] = build
 		}
-		for i := range job.Tests {
-			results[i] = runDualSourceCase(ctx, request, i, builds, interactorBuild.Executable)
-			if results[i].Verdict == judge.VerdictSystemError {
-				markRemainingAfterFatal(job, results, i)
-				break
-			}
-		}
+		results = runGroupedCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
+			return runDualSourceCase(ctx, request, index, builds, interactorBuild.Executable)
+		})
 	}
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }
@@ -186,9 +178,10 @@ func runDualSourceCase(ctx context.Context, request Request, index int, builds m
 	stdoutFiles := make([]string, 0, len(roles))
 	stderrFiles := make([]string, 0, len(roles))
 	var specs []sandbox.ProcessSpec
+	effective := caseLimits(job, test)
 	limits := sandbox.Limits{
-		Wall: job.Limits.Wall(), CPU: job.Limits.CPU(), MemoryBytes: job.Limits.Memory(),
-		OutputBytes: job.Limits.Output(), Processes: job.Limits.ProcessCount(),
+		Wall: effective.Wall(), CPU: effective.CPU(), MemoryBytes: effective.Memory(),
+		OutputBytes: effective.Output(), Processes: effective.ProcessCount(),
 	}
 	var closers []io.Closer
 	for _, role := range roles {
@@ -243,7 +236,7 @@ func runDualSourceCase(ctx context.Context, request Request, index int, builds m
 		Name: "interactor", Stdin: interactorInR, Stdout: interactorOutW,
 		Command: sandbox.Command{
 			Program: interactorProgram, Args: interactorArgs, Dir: interactorDir,
-			Limits:     interactorLimits(job),
+			Limits:     interactorLimits(job, test),
 			StderrPath: interactorStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
 			Mounts: []sandbox.Mount{
 				{Host: interactorDir, Container: interactorDir, ReadOnly: true},
@@ -253,7 +246,7 @@ func runDualSourceCase(ctx context.Context, request Request, index int, builds m
 	})
 	closers = append(closers, interactorInR, interactorInW, interactorOutR, interactorOutW)
 
-	caseCtx, cancel := context.WithTimeout(ctx, job.Limits.Wall())
+	caseCtx, cancel := context.WithTimeout(ctx, effective.Wall())
 	defer cancel()
 	broker.run()
 	processResults := request.GroupRunner.RunGroup(caseCtx, specs)

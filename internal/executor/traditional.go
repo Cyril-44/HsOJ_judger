@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/cyril/HsOJ_judger/internal/checker"
@@ -53,7 +52,9 @@ func (TraditionalExecutor) Execute(ctx context.Context, request Request) judge.J
 		defer checkerPlan.build.Cleanup()
 	}
 
-	results := runTraditionalCases(ctx, request, build, checkerPlan)
+	results := runGroupedCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
+		return runTraditionalCase(ctx, request, index, build, checkerPlan)
+	})
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }
 
@@ -102,84 +103,6 @@ func prepareChecker(ctx context.Context, request Request) (*checkerPlan, error) 
 	plan.build = build
 	plan.executable = build.Executable
 	return plan, nil
-}
-
-func runTraditionalCases(ctx context.Context, request Request, build *compiler.FileBuild, plan *checkerPlan) []judge.CaseResult {
-	job := request.Job
-	results := make([]judge.CaseResult, len(job.Tests))
-	processed := make([]bool, len(job.Tests))
-	queued := make([]bool, len(job.Tests))
-	ready := make(chan int)
-	type delivery struct {
-		index  int
-		result judge.CaseResult
-	}
-	deliveries := make(chan delivery)
-	workers := request.MaxConcurrent
-	if workers <= 0 {
-		workers = 1
-	}
-	if workers > len(job.Tests) {
-		workers = len(job.Tests)
-	}
-	groupCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var workerGroup sync.WaitGroup
-	for worker := 0; worker < workers; worker++ {
-		workerGroup.Add(1)
-		go func() {
-			defer workerGroup.Done()
-			for index := range ready {
-				deliveries <- delivery{index: index, result: runTraditionalCase(groupCtx, request, index, build, plan)}
-			}
-		}()
-	}
-	go func() {
-		workerGroup.Wait()
-		close(deliveries)
-	}()
-
-	active, complete, fatal := 0, 0, false
-schedule:
-	for complete < len(job.Tests) {
-		for i := range job.Tests {
-			if processed[i] || queued[i] || active >= workers {
-				continue
-			}
-			queued[i], active = true, active+1
-			ready <- i
-		}
-		if active == 0 {
-			for i := range job.Tests {
-				if !processed[i] {
-					results[i] = caseResult(job, i, job.Tests[i], judge.VerdictSystemError, 0)
-					results[i].Message = "case could not be scheduled"
-				}
-			}
-			break
-		}
-		item := <-deliveries
-		results[item.index], processed[item.index] = item.result, true
-		active, complete = active-1, complete+1
-		if item.result.Verdict == judge.VerdictSystemError {
-			fatal = true
-			for i := range job.Tests {
-				if !processed[i] {
-					results[i] = caseResult(job, i, job.Tests[i], judge.VerdictSystemError, 0)
-					results[i].Message = "not run after system error"
-					processed[i] = true
-					complete++
-				}
-			}
-			break schedule
-		}
-	}
-	cancel()
-	close(ready)
-	for range deliveries {
-	}
-	_ = fatal
-	return results
 }
 
 // compileUnit compiles an assembled unit through the shared cache.
@@ -272,11 +195,12 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 		return base
 	}
 	defer lease.Release()
+	limits := caseLimits(job, test)
 	command := sandbox.Command{
 		Program: program, Args: args, Dir: runDir,
 		Limits: sandbox.Limits{
-			Wall: job.Limits.Wall(), CPU: job.Limits.CPU(), MemoryBytes: job.Limits.Memory(),
-			OutputBytes: job.Limits.Output(), Processes: job.Limits.ProcessCount(),
+			Wall: limits.Wall(), CPU: limits.CPU(), MemoryBytes: limits.Memory(),
+			OutputBytes: limits.Output(), Processes: limits.ProcessCount(),
 		},
 		StdinPath: input, StdoutPath: actual, StderrPath: filepath.Join(runDir, "stderr"),
 		CPU: lease.CPU, HasCPU: true,
@@ -285,6 +209,7 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	stderrPath := filepath.Join(runDir, "stderr")
 	result := request.Runner.Run(ctx, command)
 	base.TimeMS = milliseconds(result.Elapsed)
+	base.WallTimeMS = milliseconds(result.Elapsed)
 	base.MemoryKB = result.MaxMemoryKB
 	base.OutputBytes = fileSize(actual)
 	base.ExitCode = normalizeExitCode(result.ExitCode)
@@ -305,7 +230,7 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 
 	outcome := (checker.Evaluator{Config: plan.config, Runner: request.Runner}).Check(ctx, checker.FileRequest{
 		InputPath: input, AnswerPath: answer, ActualPath: actual, WorkDir: caseDir,
-		PrivateDir: privateDir, ExecutablePath: plan.executable, Limits: job.Limits,
+		PrivateDir: privateDir, ExecutablePath: plan.executable, Limits: caseLimits(job, test),
 	})
 	if outcome.Fatal {
 		base.Verdict, base.Message = judge.VerdictSystemError, outcome.Message
