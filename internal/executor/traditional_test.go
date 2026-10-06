@@ -185,3 +185,19 @@ func TestTraditionalLanguageVersionAndOptions(t *testing.T) {
 		t.Fatalf("result=%+v case=%+v compile=%q", got, got.CaseResults[0], got.CompileError)
 	}
 }
+
+// TestFileIORedirect: fileIO jobs stage the case input as a named file in
+// the run directory, run without pipe stdio, and read back the named output
+// file as the contestant answer.
+func TestFileIORedirect(t *testing.T) {
+	b := newJobBuilder(judge.ProblemTraditional, "cpp")
+	b.source([]byte("#include <cstdio>\nint main(){ FILE* f=fopen(\"data.in\",\"r\"); int x=0; fscanf(f,\"%d\",&x); FILE* o=fopen(\"data.out\",\"w\"); fprintf(o,\"%d\\n\",x*2); return 0; }\n"))
+	input := b.addFile(judge.FileInput, []byte("21\n"))
+	answer := b.addFile(judge.FileAnswer, []byte("42\n"))
+	b.job.Tests = []judge.TestCase{{CaseID: "io", Group: 1, Scoring: judge.ScoringSum, Input: input, Answer: answer}}
+	b.job.Config.FileIO = &judge.FileIOConfig{Input: "data.in", Output: "data.out"}
+	got := runRequest(t, b.job2(), b.store)
+	if got.Verdict != judge.VerdictAccepted {
+		t.Fatalf("fileIO verdict: %v score=%d msg=%.200s compile=%.200s", got.Verdict, got.Score, got.Message, got.CompileError)
+	}
+}

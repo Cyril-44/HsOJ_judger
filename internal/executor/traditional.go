@@ -180,6 +180,15 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	if err := stageCaseFile(ctx, request, test.Input, judge.FileInput, input, "input"); err != nil {
 		return fetchCaseFailure(base, err)
 	}
+	// 文件 IO 重定向：把测试点输入复制为运行目录里的命名输入文件，
+	// 程序读它、写同名输出文件；评测读输出文件作为 contestant 输出。
+	fileIO := job.Config.FileIO
+	if fileIO != nil {
+		if err := copyFileSimple(input, filepath.Join(runDir, fileIO.Input)); err != nil {
+			base.Verdict, base.Message = judge.VerdictSystemError, "stage file-io input failed"
+			return base
+		}
+	}
 	if err := stageCaseFile(ctx, request, test.Answer, judge.FileAnswer, answer, "answer"); err != nil {
 		return fetchCaseFailure(base, err)
 	}
@@ -206,8 +215,21 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 		CPU: lease.CPU, HasCPU: true,
 		Mounts: []sandbox.Mount{{Host: filepath.Join(caseDir, "program"), Container: filepath.Join(caseDir, "program"), ReadOnly: true}},
 	}
+	if fileIO != nil {
+		// 程序自己打开文件：不给管道 stdin/stdout；运行目录可写，
+		// 输出文件落在运行后由评测侧读取。
+		command.StdinPath = ""
+		command.StdoutPath = ""
+	}
 	stderrPath := filepath.Join(runDir, "stderr")
 	result := request.Runner.Run(ctx, command)
+	fileIOMissing := false
+	if fileIO != nil {
+		// 把程序写出的输出文件搬到 contestant 输出位置，评测管道不变。
+		if copyErr := copyFileSimple(filepath.Join(runDir, fileIO.Output), actual); copyErr != nil {
+			fileIOMissing = true
+		}
+	}
 	base.TimeMS = milliseconds(result.Elapsed)
 	base.WallTimeMS = milliseconds(result.Elapsed)
 	base.MemoryKB = result.MaxMemoryKB
@@ -225,6 +247,11 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	verdict, message := classifyExecution(result, stderrPath)
 	base.Verdict, base.Message = verdict, message
 	if verdict != judge.VerdictAccepted {
+		return finish()
+	}
+	if fileIOMissing {
+		// 程序正常结束但没写输出文件：视为答案错误而不是系统错误。
+		base.Verdict, base.Message = judge.VerdictWrongAnswer, "file-io output file was not created"
 		return finish()
 	}
 

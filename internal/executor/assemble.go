@@ -47,16 +47,29 @@ func assembleUnit(ctx context.Context, store *FileStore, job judge.Job, role str
 		return nil, err
 	}
 
+	// 包装片段来源：该源码专属（双源通信题 sources[].prepend/append）优先，
+	// 其次题目级 config.wrap（对所有角色生效）。
+	var wrapPrepend, wrapAppend *judge.FileRef
+	if spec.PrependFileID != "" {
+		wrapPrepend = &judge.FileRef{FileID: spec.PrependFileID}
+	} else if job.Config.Wrap != nil {
+		wrapPrepend = job.Config.Wrap.Prepend
+	}
+	if spec.AppendFileID != "" {
+		wrapAppend = &judge.FileRef{FileID: spec.AppendFileID}
+	} else if job.Config.Wrap != nil {
+		wrapAppend = job.Config.Wrap.Append
+	}
 	wrapped := false
-	if job.Config.Wrap != nil && (job.Config.Wrap.Prepend != nil || job.Config.Wrap.Append != nil) {
+	if wrapPrepend != nil || wrapAppend != nil {
 		var prepend, appendage []byte
-		if job.Config.Wrap.Prepend != nil {
-			if prepend, err = wrapBytes(ctx, store, job.Config.Wrap.Prepend.FileID, "prepend"); err != nil {
+		if wrapPrepend != nil {
+			if prepend, err = wrapBytes(ctx, store, wrapPrepend.FileID, "prepend"); err != nil {
 				return nil, err
 			}
 		}
-		if job.Config.Wrap.Append != nil {
-			if appendage, err = wrapBytes(ctx, store, job.Config.Wrap.Append.FileID, "append"); err != nil {
+		if wrapAppend != nil {
+			if appendage, err = wrapBytes(ctx, store, wrapAppend.FileID, "append"); err != nil {
 				return nil, err
 			}
 		}

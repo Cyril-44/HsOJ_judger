@@ -154,10 +154,14 @@ type FileEntry struct {
 }
 
 // SourceSpec binds a submission source role to a file-table entry.
+// Prepend/AppendFileID reference wrap-fragment files private to this
+// source (dual-source communication problems).
 type SourceSpec struct {
-	Role       string `json:"role"`
-	FileID     string `json:"file_id"`
-	Entrypoint string `json:"entrypoint,omitempty"`
+	Role          string `json:"role"`
+	FileID        string `json:"file_id"`
+	PrependFileID string `json:"prepend_file_id,omitempty"`
+	AppendFileID  string `json:"append_file_id,omitempty"`
+	Entrypoint    string `json:"entrypoint,omitempty"`
 }
 
 // TestCase references input and answer files by table id. Both are optional;
@@ -209,6 +213,14 @@ type ProblemConfig struct {
 	Communication *CommunicationConfig `json:"communication,omitempty"`
 	Headers       []HeaderSpec         `json:"headers,omitempty"`
 	Wrap          *WrapConfig          `json:"wrap,omitempty"`
+	// FileIO redirects stdin/stdout to named sandbox files (traditional).
+	FileIO *FileIOConfig `json:"file_io,omitempty"`
+}
+
+// FileIOConfig names the sandbox files the submission reads/writes.
+type FileIOConfig struct {
+	Input  string `json:"input"`
+	Output string `json:"output"`
 }
 
 type Limits struct {
@@ -480,6 +492,20 @@ func validateStorage(s StorageSpec) error {
 	return nil
 }
 
+// plainFileName accepts single-component names (letters, digits, ._-):
+// no separators, no traversal, no control characters.
+func plainFileName(name string) bool {
+	if name == "" || len(name) > 128 || strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func validFileKind(kind string) bool {
 	switch kind {
 	case FileSource, FileInput, FileAnswer, FileChecker, FileInteractor, FileHarness, FileHeader, FileWrap:
@@ -535,6 +561,14 @@ func (j Job) validateTests() error {
 }
 
 func (j Job) validateConfig() error {
+	if c := j.Config.FileIO; c != nil {
+		if j.ProblemType != ProblemTraditional {
+			return errors.New("file_io is only valid for traditional problems")
+		}
+		if !plainFileName(c.Input) || !plainFileName(c.Output) {
+			return errors.New("file_io names must be plain file names")
+		}
+	}
 	if j.Config.Checker != nil {
 		switch j.Config.Checker.Kind {
 		case "", CheckerDefault:
