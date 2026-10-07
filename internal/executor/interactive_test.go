@@ -49,32 +49,34 @@ func TestInteractiveWrongAnswer(t *testing.T) {
 }
 
 func TestCommunicationDualSource(t *testing.T) {
-	// The interactor asks main for a value, forwards it to partner, and
-	// requires partner to echo it back.
+	// 顺序两阶段协议：阶段一 interactor 只见 main，把它问出的值写进 out1；
+	// 阶段二 interactor 读 out1（argv[3]），把值发给 partner 并验收回显。
 	interactor := strings.Join([]string{
 		"#include \"testlib.h\"",
 		"#include <bits/stdc++.h>",
 		"using namespace std;",
 		"int main(int argc, char** argv) {",
 		"  registerInteraction(argc, argv);",
-		"  cout << \"main\\tSEND\" << endl << flush;",
-		"  string line;",
-		"  if (!getline(cin, line)) quitf(_wa, \"no main reply\");",
-		"  string role, body;",
-		"  stringstream ss(line);",
-		"  getline(ss, role, '\\t'); getline(ss, body);",
-		"  if (role != \"main\" || body != \"42\") quitf(_wa, \"bad main reply\");",
-		"  cout << \"partner\\t42\" << endl << flush;",
-		"  if (!getline(cin, line)) quitf(_wa, \"no partner reply\");",
-		"  stringstream ss2(line);",
-		"  getline(ss2, role, '\\t'); getline(ss2, body);",
-		"  if (role != \"partner\" || body != \"42\") quitf(_wa, \"bad partner reply\");",
-		"  quitf(_ok, \"exchange complete\");",
+		"  if (argc >= 4) {",
+		"    ifstream prev(argv[3]); string expected; prev >> expected;",
+		"    cout << expected << endl << flush;",
+		"    string reply; if (!getline(cin, reply)) quitf(_wa, \"no partner reply\");",
+		"    istringstream rs(reply); string tok; rs >> tok;",
+		"    if (tok != expected) quitf(_wa, \"bad partner reply\");",
+		"    quitf(_ok, \"exchange complete\");",
+		"  } else {",
+		"    cout << \"SEND\" << endl << flush;",
+		"    string line; if (!getline(cin, line)) quitf(_wa, \"no main reply\");",
+		"    istringstream ss(line); string tok; ss >> tok;",
+		"    if (tok != \"42\") quitf(_wa, \"bad main reply\");",
+		"    ofstream out(argv[2]); out << tok << endl;",
+		"    quitf(_ok, \"phase1 complete\");",
+		"  }",
 		"}",
 	}, "\n")
 	b := newJobBuilder(judge.ProblemCommunication, "python")
 	b.addSource(judge.RoleMain, []byte("import sys\nline = sys.stdin.readline().rstrip('\\n')\nif line.endswith('SEND'):\n    print('42', flush=True)\n"))
-	b.addSource(judge.RolePartner, []byte("import sys\nvalue = sys.stdin.readline().rstrip('\\n').split('\\t')[-1]\nprint(value, flush=True)\n"))
+	b.addSource(judge.RolePartner, []byte("import sys\nvalue = sys.stdin.readline().rstrip('\\n')\nprint(value, flush=True)\n"))
 	b.testCase("case-1", "", "")
 	b.job.Config.Interactor = &judge.FileRef{FileID: b.addFile(judge.FileInteractor, []byte(interactor))}
 	b.job.Config.Communication = &judge.CommunicationConfig{Mode: judge.CommunicationDualSource}

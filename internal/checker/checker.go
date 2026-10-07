@@ -52,6 +52,29 @@ func isWrongAnswerExit(code int) bool {
 // PointsOutcome decodes a partial-credit finish: a points line in the
 // program output turns an otherwise-unclassified exit into a scored
 // acceptance. ok reports whether such a line was found.
+// PointsOutcomeRaw reports the quitp points line as (points, max, found);
+// max is the optional third field (0 when absent).
+func PointsOutcomeRaw(stdout []byte) (points, max float64, ok bool) {
+	scanner := bufio.NewScanner(bytes.NewReader(stdout))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) >= 2 && fields[0] == "points" {
+			parsed, err := strconv.ParseFloat(fields[1], 64)
+			if err != nil || parsed < 0 {
+				continue
+			}
+			maximum := 0.0
+			if len(fields) >= 3 {
+				if m, err := strconv.ParseFloat(fields[2], 64); err == nil && m > 0 {
+					maximum = m
+				}
+			}
+			return parsed, maximum, true
+		}
+	}
+	return 0, 0, false
+}
+
 func PointsOutcome(stdout, stderr []byte) (score int, message string, ok bool) {
 	if score, message, found := ParseTestlibPoints(stdout); found {
 		return score, message, true

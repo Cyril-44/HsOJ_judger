@@ -1,14 +1,10 @@
 package executor
 
 import (
-	"bufio"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/cyril/HsOJ_judger/internal/checker"
@@ -81,7 +77,7 @@ func (CommunicationExecutor) Execute(ctx context.Context, request Request) judge
 			builds[role] = build
 		}
 		results = runGroupedCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
-			return runDualSourceCase(ctx, request, index, builds, interactorBuild.Executable)
+			return runSequentialPhases(ctx, request, index, builds, interactorBuild.Executable)
 		})
 	}
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
@@ -125,329 +121,238 @@ func linkedProgramFactory(binary string) programFactory {
 	}
 }
 
-// runDualSourceCase runs both contestants and the muxed interactor for one
-// test case.
-func runDualSourceCase(ctx context.Context, request Request, index int, builds map[string]*compiler.FileBuild, interactorPath string) judge.CaseResult {
+// runSequentialPhases implements the two-phase dual-source protocol:
+//
+//	phase 1 — main ↔ interactor(argv: in, out1)：interactor 写出 out1；
+//	phase 2 — partner ↔ interactor(argv: in, out2, out1)：interactor 读入
+//	          阶段一的 out1，写出最终 out2 并以退出码/quitp 给出判定与分数。
+//
+// 阶段二的结果即本测试点结果；两个程序与 interactor 的对话各算各的时限。
+func runSequentialPhases(ctx context.Context, request Request, index int, builds map[string]*compiler.FileBuild, interactorPath string) judge.CaseResult {
+	out1, phase1 := runCommPhase(ctx, request, index, judge.RoleMain, builds, interactorPath, "")
+	if phase1.Verdict == judge.VerdictSystemError {
+		return phase1
+	}
+	_, phase2 := runCommPhase(ctx, request, index, judge.RolePartner, builds, interactorPath, out1)
+	return phase2
+}
+
+// runCommPhase runs one participant against a fresh interactor invocation.
+// interactorOut is the previous phase's answer file ("" for phase 1); it is
+// staged read-only beside the input as the third argv file.  The phase's own
+// answer is written by the interactor to argv[2] and copied back to a host
+// temp path, returned for the next phase (or judged directly).
+func runCommPhase(ctx context.Context, request Request, index int, role string, builds map[string]*compiler.FileBuild, interactorPath, interactorOut string) (string, judge.CaseResult) {
 	job := request.Job
 	test := job.Tests[index]
 	base := caseResult(job, index, test, judge.VerdictSystemError, 0)
-	caseDir, err := os.MkdirTemp(request.WorkRoot, "communication-case-")
+	caseDir, err := os.MkdirTemp(request.WorkRoot, "comm-phase-")
 	if err != nil {
 		base.Message = "create case workspace failed"
-		return base
+		return "", base
 	}
 	defer os.RemoveAll(caseDir)
 	input := filepath.Join(caseDir, "input")
-	answer := filepath.Join(caseDir, "answer")
 	if err := stageCaseFile(ctx, request, test.Input, judge.FileInput, input, "input"); err != nil {
-		return fetchCaseFailure(base, err)
+		return "", fetchCaseFailure(base, err)
 	}
-	if err := stageCaseFile(ctx, request, test.Answer, judge.FileAnswer, answer, "answer"); err != nil {
-		return fetchCaseFailure(base, err)
+	// interactor argv：[in, out(本阶段可写), out1(上一阶段答案，仅阶段二)]。
+	outLocal := filepath.Join(caseDir, "phase-out")
+	if err := os.WriteFile(outLocal, nil, 0600); err != nil {
+		base.Message = "prepare phase output failed"
+		return "", base
+	}
+	fileArgs := []string{input, outLocal}
+	if interactorOut != "" {
+		shared := filepath.Join(caseDir, "out1")
+		if err := copyFileSimple(interactorOut, shared); err != nil {
+			base.Message = "stage phase output failed"
+			return "", base
+		}
+		fileArgs = append(fileArgs, shared)
 	}
 
+	userDir := filepath.Join(caseDir, "user")
+	interactorDir := filepath.Join(caseDir, "interactor")
+	if err := os.MkdirAll(userDir, 0755); err != nil {
+		base.Message = "create process workspace failed"
+		return "", base
+	}
+	if err := os.MkdirAll(interactorDir, 0755); err != nil {
+		base.Message = "create process workspace failed"
+		return "", base
+	}
+	userProgram, userArgs, err := stageProgramIn(builds[role], userDir)
+	if err != nil {
+		base.Message = "prepare participant failed"
+		return "", base
+	}
+	interactorProgram, interactorArgs, err := stageBinaryIn(interactorPath, interactorDir, fileArgs...)
+	if err != nil {
+		base.Message = "prepare interactor failed"
+		return "", base
+	}
+
+	userStdout := filepath.Join(caseDir, "user.stdout")
+	userStderr := filepath.Join(caseDir, "user.stderr")
+	interactorStderr := filepath.Join(caseDir, "interactor.stderr")
+	feedPath := filepath.Join(caseDir, "feed")
+	userStdoutFile, err := os.OpenFile(userStdout, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		base.Message = "prepare output capture failed"
+		return "", base
+	}
+	defer userStdoutFile.Close()
+	feedFile, err := os.OpenFile(feedPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		base.Message = "prepare feed capture failed"
+		return "", base
+	}
+	defer feedFile.Close()
+
+	userToJudge, judgeToUser, closePipes, err := makePipePair()
+	if err != nil {
+		base.Message = "create interactive pipes failed"
+		return "", base
+	}
+	defer closePipes()
 	lease, err := leaseCPU(ctx, request)
 	if err != nil {
 		base.Message = "cpu allocation failed"
-		return base
+		return "", base
 	}
 	defer lease.Release()
-
-	roles := []string{judge.RoleMain, judge.RolePartner}
-	broker := newMuxBroker(roles)
-	interactorInR, interactorInW, err := os.Pipe()
-	if err != nil {
-		base.Message = "create communication pipe failed"
-		return base
-	}
-	interactorOutR, interactorOutW, err := os.Pipe()
-	if err != nil {
-		closeAll(interactorInR, interactorInW)
-		base.Message = "create communication pipe failed"
-		return base
-	}
-	interactorDir := filepath.Join(caseDir, "interactor")
-	interactorStderr := filepath.Join(caseDir, "interactor.stderr")
-	interactorProgram, interactorArgs, err := stageBinaryIn(interactorPath, interactorDir, input, answer)
-	if err != nil {
-		closeAll(interactorInR, interactorInW, interactorOutR, interactorOutW)
-		base.Message = "prepare interactor failed"
-		return base
-	}
-
-	stdoutFiles := make([]string, 0, len(roles))
-	stderrFiles := make([]string, 0, len(roles))
-	var specs []sandbox.ProcessSpec
 	effective := caseLimits(job, test)
 	limits := sandbox.Limits{
 		Wall: effective.Wall(), CPU: effective.CPU(), MemoryBytes: effective.Memory(),
 		OutputBytes: effective.Output(), Processes: effective.ProcessCount(),
 	}
-	var closers []io.Closer
-	for _, role := range roles {
-		dir := filepath.Join(caseDir, role)
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			closeAll(append(closers, interactorInR, interactorInW, interactorOutR, interactorOutW)...)
-			base.Message = "create participant workspace failed"
-			return base
-		}
-		program, args, err := stageProgramIn(builds[role], dir)
-		if err != nil {
-			closeAll(append(closers, interactorInR, interactorInW, interactorOutR, interactorOutW)...)
-			base.Message = "prepare participant failed"
-			return base
-		}
-		stdinR, stdinW, err := os.Pipe()
-		if err != nil {
-			closeAll(append(closers, interactorInR, interactorInW, interactorOutR, interactorOutW)...)
-			base.Message = "create communication pipe failed"
-			return base
-		}
-		stdoutR, stdoutW, err := os.Pipe()
-		if err != nil {
-			closeAll(append(closers, stdinR, stdinW, interactorInR, interactorInW, interactorOutR, interactorOutW)...)
-			base.Message = "create communication pipe failed"
-			return base
-		}
-		closers = append(closers, stdinR, stdinW, stdoutR, stdoutW)
-		broker.attach(role, stdinW, stdoutR)
-		capture := filepath.Join(caseDir, role+".stdout")
-		stderrCapture := filepath.Join(caseDir, role+".stderr")
-		stdoutFiles = append(stdoutFiles, capture)
-		stderrFiles = append(stderrFiles, stderrCapture)
-		captureFile, err := os.OpenFile(capture, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-		if err != nil {
-			closeAll(closers...)
-			base.Message = "prepare output capture failed"
-			return base
-		}
-		closers = append(closers, captureFile)
-		specs = append(specs, sandbox.ProcessSpec{
-			Name: role, Stdin: stdinR, Stdout: &teeWriter{pipe: stdoutW, capture: captureFile},
+	specs := []sandbox.ProcessSpec{
+		{
+			Name: role, Stdin: judgeToUser.reader,
+			Stdout: &startWriter{writer: &teeWriter{pipe: userToJudge.writer, capture: userStdoutFile}},
 			Command: sandbox.Command{
-				Program: program, Args: args, Dir: dir, Limits: limits,
-				StderrPath: stderrCapture, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
-				Mounts: []sandbox.Mount{{Host: dir, Container: dir, ReadOnly: true}},
-			},
-		})
-	}
-	broker.attachInteractor(interactorInW, interactorOutR)
-	specs = append(specs, sandbox.ProcessSpec{
-		Name: "interactor", Stdin: interactorInR, Stdout: interactorOutW,
-		Command: sandbox.Command{
-			Program: interactorProgram, Args: interactorArgs, Dir: interactorDir,
-			Limits:     interactorLimits(job, test),
-			StderrPath: interactorStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
-			Mounts: []sandbox.Mount{
-				{Host: interactorDir, Container: interactorDir, ReadOnly: true},
-				{Host: caseDir, Container: caseDir, ReadOnly: true},
+				Program: userProgram, Args: userArgs, Dir: userDir, Limits: limits,
+				StderrPath: userStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
+				Mounts: []sandbox.Mount{{Host: userDir, Container: userDir, ReadOnly: true}},
 			},
 		},
-	})
-	closers = append(closers, interactorInR, interactorInW, interactorOutR, interactorOutW)
-
+		{
+			Name: "interactor", Stdin: userToJudge.reader,
+			Stdout: &teeWriter{pipe: judgeToUser.writer, capture: feedFile},
+			Command: sandbox.Command{
+				Program: interactorProgram, Args: interactorArgs, Dir: interactorDir,
+				Limits:     interactorLimits(job, test),
+				StderrPath: interactorStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
+				Mounts: []sandbox.Mount{
+					{Host: interactorDir, Container: interactorDir, ReadOnly: true},
+					{Host: caseDir, Container: caseDir, ReadOnly: true},
+				},
+			},
+		},
+	}
 	caseCtx, cancel := context.WithTimeout(ctx, effective.Wall())
 	defer cancel()
-	broker.run()
 	processResults := request.GroupRunner.RunGroup(caseCtx, specs)
-	// Close every pipe end so the broker scanners drain and exit.
-	closeAll(closers...)
-	_ = broker.wait()
-
-	var elapsed time.Duration
-	var memory int64
-	verdict := judge.VerdictAccepted
-	message := ""
-	for i, item := range processResults {
-		if item.Name == "interactor" {
-			continue
+	closePipes()
+	userResult, judgeResult := processResult(processResults, role), processResult(processResults, "interactor")
+	base.TimeMS = maxDuration(userResult.Elapsed, judgeResult.Elapsed).Milliseconds()
+	base.MemoryKB = maxI64(userResult.MaxMemoryKB, judgeResult.MaxMemoryKB)
+	base.OutputBytes = fileSize(userStdout)
+	base.ExitCode = normalizeExitCode(userResult.ExitCode)
+	base.Stderr = boundedFileMessage(userStderr, 4096)
+	var outputTruncated, feedTruncated bool
+	base.Output, outputTruncated = artifactText(userStdout, judge.MaxArtifactBytes)
+	base.Feed, feedTruncated = artifactText(feedPath, judge.MaxArtifactBytes)
+	finish := func(outPath string) (string, judge.CaseResult) {
+		if outputTruncated {
+			base.Message = noteArtifactTruncation(base.Message, "output")
 		}
-		if item.Result.Elapsed > elapsed {
-			elapsed = item.Result.Elapsed
+		if feedTruncated {
+			base.Message = noteArtifactTruncation(base.Message, "feed")
 		}
-		if item.Result.MaxMemoryKB > memory {
-			memory = item.Result.MaxMemoryKB
-		}
-		if item.Result.SandboxError {
-			detail := boundedFileMessage(stderrFiles[i], 512)
-			if item.Result.Err != nil {
-				detail = detail + " " + item.Result.Err.Error()
+		return outPath, base
+	}
+	// 阶段答案：interactor 对 argv[2]（out1 副本）的写入是本阶段产物。
+	hostOut, outErr := copyPhaseOutput(interactorArgs, caseDir)
+	if outErr != nil {
+		base.Verdict, base.Message = judge.VerdictSystemError, "collect phase output failed"
+		return finish("")
+	}
+	userVerdict, message := classifyExecution(userResult, userStderr)
+	base.Verdict, base.Message = userVerdict, message
+	if userVerdict != judge.VerdictAccepted {
+		return finish(hostOut)
+	}
+	switch {
+	case judgeResult.SandboxError:
+		base.Verdict, base.Message = judge.VerdictSystemError, "interactor sandbox failed"
+	case judgeResult.TimedOut:
+		base.Verdict, base.Message = judge.VerdictSystemError, "interactor time limit exceeded"
+	case judgeResult.ExitCode == checker.ExitOk:
+		base.Verdict, base.Score = judge.VerdictAccepted, 100
+	case checker.IsWrongAnswerExit(judgeResult.ExitCode):
+		base.Verdict, base.Message = judge.VerdictWrongAnswer, boundedFileMessage(interactorStderr, 4096)
+		base.CheckerMessage = boundedFileMessage(interactorStderr, 4096)
+	default:
+		if points, max, found := checker.PointsOutcomeRaw(readAll(interactorStderr)); found {
+			ratio := points / scoreMaximum(job)
+			if max > 0 {
+				ratio = points / max
 			}
-			verdict, message = judge.VerdictSystemError, "participant sandbox failed: "+detail
-			break
+			base.Verdict = judge.VerdictAccepted
+			base.Score = clampPercent(ratio * 100)
+			return finish(hostOut)
 		}
-		if item.Result.TimedOut {
-			verdict, message = judge.VerdictTimeLimit, "communication time limit exceeded"
-			break
-		}
-		if item.Result.ExitCode != 0 {
-			base.ExitCode = normalizeExitCode(item.Result.ExitCode)
-			base.Stderr = boundedFileMessage(stderrFiles[i], 4096)
-			verdict, message = judge.VerdictRuntimeError, boundedFileMessage(stderrFiles[i], 4096)
-			break
-		}
+		base.Verdict = judge.VerdictSystemError
+		base.Message = fmt.Sprintf("interactor failed (exit %d): %s", judgeResult.ExitCode, boundedFileMessage(interactorStderr, 512))
 	}
-	if verdict == judge.VerdictAccepted {
-		judgeResult := processResult(processResults, "interactor")
-		switch {
-		case judgeResult.SandboxError:
-			verdict, message = judge.VerdictSystemError, "interactor sandbox failed: "+boundedFileMessage(interactorStderr, 512)
-		case judgeResult.TimedOut:
-			verdict, message = judge.VerdictSystemError, "interactor time limit exceeded"
-		case judgeResult.ExitCode == checker.ExitOk:
-			verdict = judge.VerdictAccepted
-		case checker.IsWrongAnswerExit(judgeResult.ExitCode):
-			verdict, message = judge.VerdictWrongAnswer, boundedFileMessage(interactorStderr, 4096)
-		default:
-			// quitp/_pc finishes carry a points line in the interactor output.
-			if points, _, found := checker.PointsOutcome(nil, []byte(boundedFileMessage(interactorStderr, 4096))); found {
-				verdict = judge.VerdictAccepted
-				base.Score = clampScore(points)
-			} else {
-				verdict, message = judge.VerdictSystemError, fmt.Sprintf("interactor failed (exit %d): %s", judgeResult.ExitCode, boundedFileMessage(interactorStderr, 512))
-			}
-		}
-	}
-	base.TimeMS, base.MemoryKB = elapsed.Milliseconds(), memory
-	base.Verdict, base.Message = verdict, message
-	if verdict == judge.VerdictAccepted {
-		base.Score = 100
-	}
-	base.CheckerMessage = boundedFileMessage(interactorStderr, 4096)
-	var output int64
-	for _, path := range stdoutFiles {
-		output += fileSize(path)
-	}
-	base.OutputBytes = output
-	outputText, outputTruncated := combinedArtifact(stdoutFiles)
-	base.Output = outputText
-	if outputTruncated {
-		base.Message = noteArtifactTruncation(base.Message, "output")
-	}
-	return base
+	return finish(hostOut)
 }
 
-// muxBroker wires participants to the interactor with role-prefixed lines.
-type muxBroker struct {
-	roles []string
-
-	interactorStdin  io.WriteCloser
-	interactorStdout io.ReadCloser
-
-	participantStdin  map[string]io.WriteCloser
-	participantStdout map[string]io.ReadCloser
-
-	wg       sync.WaitGroup
-	errOnce  sync.Once
-	firstErr error
-}
-
-func newMuxBroker(roles []string) *muxBroker {
-	return &muxBroker{
-		roles:             roles,
-		participantStdin:  make(map[string]io.WriteCloser, len(roles)),
-		participantStdout: make(map[string]io.ReadCloser, len(roles)),
+// copyPhaseOutput copies the interactor's argv[2] (the staged answer copy)
+// out to a host temp file so the next phase (or judging) can read it after
+// this phase's workspace is cleaned up.
+func copyPhaseOutput(interactorArgs []string, caseDir string) (string, error) {
+	if len(interactorArgs) < 2 {
+		return "", nil
 	}
-}
-
-func (b *muxBroker) attach(role string, stdin io.WriteCloser, stdout io.ReadCloser) {
-	b.participantStdin[role] = stdin
-	b.participantStdout[role] = stdout
-}
-
-func (b *muxBroker) attachInteractor(stdin io.WriteCloser, stdout io.ReadCloser) {
-	b.interactorStdin = stdin
-	b.interactorStdout = stdout
-}
-
-// run pumps lines until every source reaches EOF. Participant lines gain the
-// "<role>\t" prefix toward the interactor; interactor lines are routed back.
-func (b *muxBroker) run() {
-	interactorWriter := bufio.NewWriter(b.interactorStdin)
-	var writeMu sync.Mutex
-	for _, role := range b.roles {
-		role := role
-		b.wg.Add(1)
-		go func() {
-			defer b.wg.Done()
-			scanner := bufio.NewScanner(b.participantStdout[role])
-			scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
-			for scanner.Scan() {
-				writeMu.Lock()
-				_, err := fmt.Fprintf(interactorWriter, "%s\t%s\n", role, scanner.Text())
-				flushErr := interactorWriter.Flush()
-				writeMu.Unlock()
-				if err != nil || flushErr != nil {
-					b.fail(errOr(err, flushErr))
-					return
-				}
-			}
-			if err := scanner.Err(); err != nil {
-				b.fail(err)
-			}
-		}()
+	staged := interactorArgs[1]
+	out, err := os.CreateTemp("", "comm-phase-out-")
+	if err != nil {
+		return "", err
 	}
-	b.wg.Add(1)
-	go func() {
-		defer b.wg.Done()
-		scanner := bufio.NewScanner(b.interactorStdout)
-		scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
-		writers := make(map[string]*bufio.Writer, len(b.roles))
-		for role, stdin := range b.participantStdin {
-			writers[role] = bufio.NewWriter(stdin)
-		}
-		for scanner.Scan() {
-			role, line, ok := splitRoleLine(scanner.Text())
-			if !ok {
-				continue
-			}
-			writer, found := writers[role]
-			if !found {
-				continue
-			}
-			if _, err := writer.WriteString(line + "\n"); err != nil {
-				b.fail(err)
-				return
-			}
-			if err := writer.Flush(); err != nil {
-				b.fail(err)
-				return
-			}
-		}
-		if err := scanner.Err(); err != nil {
-			b.fail(err)
-		}
-	}()
-}
-
-func (b *muxBroker) fail(err error) {
-	b.errOnce.Do(func() { b.firstErr = err })
-}
-
-func (b *muxBroker) wait() error {
-	b.wg.Wait()
-	return b.firstErr
-}
-
-func errOr(first, second error) error {
-	if first != nil {
-		return first
+	defer out.Close()
+	data, err := os.ReadFile(staged)
+	if err != nil {
+		return "", err
 	}
-	return second
+	if _, err := out.Write(data); err != nil {
+		return "", err
+	}
+	return out.Name(), nil
 }
 
-func splitRoleLine(line string) (string, string, bool) {
-	role, rest, ok := strings.Cut(line, "\t")
-	if !ok || role == "" {
-		return "", "", false
+// scoreMaximum returns the configured quitp upper bound (default 1 = the
+// interactor reports a [0,1] ratio directly).
+func scoreMaximum(job judge.Job) float64 {
+	if opts := job.Config.Judge; opts != nil && opts.ScoreMax > 0 {
+		return opts.ScoreMax
 	}
-	return role, rest, true
+	return 1
 }
 
-func closeAll(closers ...io.Closer) {
-	for _, closer := range closers {
-		if closer != nil {
-			_ = closer.Close()
-		}
+func clampPercent(v float64) int {
+	if v < 0 {
+		return 0
 	}
+	if v > 100 {
+		return 100
+	}
+	return int(v + 0.5)
+}
+
+func readAll(path string) []byte {
+	data, _ := os.ReadFile(path)
+	return data
 }

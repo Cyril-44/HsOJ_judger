@@ -178,7 +178,7 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 			Stdout: &teeWriter{pipe: judgeToUser.writer, capture: feedFile},
 			Command: sandbox.Command{
 				Program: interactorProgram, Args: interactorArgs, Dir: interactorDir,
-				Limits:  interactorLimits(job, test),
+				Limits:     interactorLimits(job, test),
 				StderrPath: interactorStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
 				Mounts: []sandbox.Mount{
 					{Host: interactorDir, Container: interactorDir, ReadOnly: true},
@@ -229,8 +229,17 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 		base.CheckerMessage = boundedFileMessage(interactorStderr, 4096)
 	default:
 		// quitp/_pc finishes carry a points line in the interactor output.
-		if points, _, found := checker.PointsOutcome(nil, []byte(boundedFileMessage(interactorStderr, 4096))); found {
-			base.Verdict, base.Score = judge.VerdictAccepted, clampScore(points)
+		// 分数范围归一化：默认 [0,1] 比例；题目可配 [0,x]（scoreMax），
+		// 或 quitp 第三字段自带 max —— 折算成 [0,100] 的百分比。
+		if points, max, found := checker.PointsOutcomeRaw([]byte(boundedFileMessage(interactorStderr, 4096))); found {
+			ratio := points / 1
+			if max > 0 {
+				ratio = points / max
+			} else if opts := job.Config.Judge; opts != nil && opts.ScoreMax > 0 {
+				ratio = points / opts.ScoreMax
+			}
+			base.Verdict = judge.VerdictAccepted
+			base.Score = clampPercent(ratio * 100)
 			return finish()
 		}
 		base.Verdict = judge.VerdictSystemError

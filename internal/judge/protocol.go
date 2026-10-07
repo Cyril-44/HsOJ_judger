@@ -215,6 +215,15 @@ type ProblemConfig struct {
 	Wrap          *WrapConfig          `json:"wrap,omitempty"`
 	// FileIO redirects stdin/stdout to named sandbox files (traditional).
 	FileIO *FileIOConfig `json:"file_io,omitempty"`
+	// Judge tunes interactor-side judging (interactive/communication).
+	Judge *JudgeOptions `json:"judge,omitempty"`
+}
+
+// JudgeOptions: when the interactor itself decides the score, ScoreMax is
+// the upper bound of its quitp range (default 1 — the interactor reports a
+// [0,1] ratio; e.g. 100 for [0,100] ranges).
+type JudgeOptions struct {
+	ScoreMax float64 `json:"score_max,omitempty"`
 }
 
 // FileIOConfig names the sandbox files the submission reads/writes.
