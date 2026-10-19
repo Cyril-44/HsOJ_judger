@@ -1,0 +1,12 @@
+[Unit]
+Description=Bounded HsOJ temporary files (work, compile cache, isolate boxes)
+Before=hsoj-judge.service
+
+[Mount]
+What=tmpfs
+Where=/var/lib/hsoj-judge
+Type=tmpfs
+Options=size=2G,nr_inodes=65536,mode=0755,nosuid,nodev
+
+[Install]
+WantedBy=multi-user.target

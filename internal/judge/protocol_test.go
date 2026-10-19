@@ -16,7 +16,7 @@ func storage() StorageSpec {
 }
 
 func entry(id, kind string) FileEntry {
-	return FileEntry{ID: uuid(id), Kind: kind, ObjectKey: "testdata/" + id,
+	return FileEntry{ID: uuid(id), Kind: kind, ObjectKey: uuid(id),
 		SHA256: "0000000000000000000000000000000000000000000000000000000000000000", Bytes: 10}
 }
 

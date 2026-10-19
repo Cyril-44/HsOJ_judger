@@ -14,6 +14,7 @@ import (
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
 	"github.com/cyril/HsOJ_judger/internal/object"
+	"github.com/cyril/HsOJ_judger/internal/safefile"
 )
 
 var errFatalObject = errors.New("object transfer failed")
@@ -119,7 +120,11 @@ var (
 )
 
 func copyFile(source, destination string, mode os.FileMode) error {
-	in, err := os.Open(source)
+	return copyFileLimit(source, destination, mode, judge.MaxObjectBytes)
+}
+
+func copyFileLimit(source, destination string, mode os.FileMode, limit int64) error {
+	in, err := safefile.Open(source)
 	if err != nil {
 		return err
 	}
@@ -131,11 +136,19 @@ func copyFile(source, destination string, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
 		return err
 	}
-	out, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	out, err := safefile.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(out, in)
+	written, copyErr := io.Copy(out, io.LimitReader(in, limit+1))
+	if copyErr == nil && written > limit {
+		copyErr = errSize
+	}
+	if copyErr == nil {
+		// The worker uses umask 0077. Guest-readable copies must retain their
+		// requested mode even though the guest runs under a different UID.
+		copyErr = out.Chmod(mode.Perm())
+	}
 	closeErr := out.Close()
 	if copyErr != nil {
 		return copyErr
@@ -144,7 +157,7 @@ func copyFile(source, destination string, mode os.FileMode) error {
 }
 
 func fileHash(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := safefile.Open(path)
 	if err != nil {
 		return "", err
 	}
@@ -160,7 +173,7 @@ func boundedFileMessage(path string, limit int64) string {
 	if limit <= 0 || limit > 16<<10 {
 		limit = 4096
 	}
-	f, err := os.Open(path)
+	f, err := safefile.Open(path)
 	if err != nil {
 		return ""
 	}
@@ -180,7 +193,7 @@ func artifactText(path string, limit int64) (string, bool) {
 	if limit <= 0 {
 		limit = judge.MaxArtifactBytes
 	}
-	f, err := os.Open(path)
+	f, err := safefile.Open(path)
 	if err != nil {
 		return "", false
 	}

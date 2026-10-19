@@ -2,3 +2,5 @@
 judge-worker.log
 .env
 /judge-worker
+__pycache__/
+/deploy/minio-account/minio-account

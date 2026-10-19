@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
+	"github.com/cyril/HsOJ_judger/internal/safefile"
 	"github.com/cyril/HsOJ_judger/internal/sandbox"
 )
 
@@ -72,10 +73,12 @@ type FileResult struct {
 }
 
 type FileService struct {
-	Runner       sandbox.Runner
-	CacheRoot    string
-	Languages    map[string]Language
-	ToolchainTag string
+	Runner        sandbox.Runner
+	CacheRoot     string
+	Languages     map[string]Language
+	ToolchainTag  string
+	CacheMaxBytes int64
+	CacheMaxItems int
 }
 
 func (s FileService) Compile(ctx context.Context, request FileRequest) FileResult {
@@ -132,18 +135,16 @@ func (s FileService) Compile(ctx context.Context, request FileRequest) FileResul
 	executable := filepath.Join(workspace, "executable")
 	cachePath, cacheDigest, cached, err := s.lookupCache(request, def)
 	if err == nil && cached {
-		if err := copyExecutable(cachePath, executable); err != nil {
-			_ = build.Cleanup()
-			return FileResult{Failure: FailureSandbox, Message: "compiler cache read failed"}
+		if err := copyExecutable(cachePath, executable); err == nil {
+			if copiedDigest, digestErr := fileDigest(executable); digestErr == nil && copiedDigest == cacheDigest {
+				build.Executable = executable
+				build.Run = substitute(def.Run, map[string]string{"source": source, "binary": executable})
+				build.FromCache = true
+				return FileResult{Build: &build, Failure: FailureNone}
+			}
 		}
-		if copiedDigest, digestErr := fileDigest(executable); digestErr != nil || copiedDigest != cacheDigest {
-			_ = build.Cleanup()
-			return FileResult{Failure: FailureSandbox, Message: "compiler cache checksum mismatch"}
-		}
-		build.Executable = executable
-		build.Run = substitute(def.Run, map[string]string{"source": source, "binary": executable})
-		build.FromCache = true
-		return FileResult{Build: &build, Failure: FailureNone}
+		// A cache eviction or corrupt entry is a miss, never a judge failure.
+		_ = os.Remove(executable)
 	}
 
 	args := substitute(def.Compile, map[string]string{"source": source, "output": executable})
@@ -257,7 +258,7 @@ func (s FileService) lookupCache(request FileRequest, def Language) (string, str
 	if err != nil || !info.Mode().IsRegular() || info.IsDir() {
 		return cachePath, "", false, nil
 	}
-	expected, readErr := os.ReadFile(checksumPath)
+	expected, readErr := safefile.ReadLimit(checksumPath, 128)
 	if readErr != nil || validateDigest(strings.TrimSpace(string(expected))) != nil {
 		return cachePath, "", false, nil
 	}
@@ -271,6 +272,8 @@ func (s FileService) lookupCache(request FileRequest, def Language) (string, str
 }
 
 func (s FileService) storeCache(cachePath, executable string) error {
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
 	checksumPath := cachePath + ".sha256"
 	if cachePath == "" {
 		return nil
@@ -291,7 +294,7 @@ func (s FileService) storeCache(cachePath, executable string) error {
 			_ = os.Remove(name)
 		}
 	}()
-	source, err := os.Open(executable)
+	source, err := safefile.Open(executable)
 	if err != nil {
 		return err
 	}
@@ -335,7 +338,7 @@ func (s FileService) storeCache(cachePath, executable string) error {
 	}
 	checksumCommitted = true
 	ok = true
-	return nil
+	return pruneCache(s.CacheRoot, s.CacheMaxBytes, s.CacheMaxItems)
 }
 
 func compileLimits(l judge.Limits) sandbox.Limits {
@@ -363,7 +366,7 @@ func compileEnvironment(def Language) []string {
 }
 
 func copyIntoWorkspace(source, workspace, name string) (string, error) {
-	in, err := os.Open(source)
+	in, err := safefile.Open(source)
 	if err != nil {
 		return "", err
 	}
@@ -373,7 +376,7 @@ func copyIntoWorkspace(source, workspace, name string) (string, error) {
 		return "", errors.New("source is not regular")
 	}
 	destination := filepath.Join(workspace, name)
-	out, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	out, err := safefile.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return "", err
 	}
@@ -391,16 +394,19 @@ func copyIntoWorkspace(source, workspace, name string) (string, error) {
 }
 
 func copyExecutable(source, destination string) error {
-	in, err := os.Open(source)
+	in, err := safefile.Open(source)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0755)
+	out, err := safefile.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0755)
 	if err != nil {
 		return err
 	}
 	_, copyErr := io.Copy(out, in)
+	if copyErr == nil {
+		copyErr = out.Chmod(0755)
+	}
 	closeErr := out.Close()
 	if copyErr != nil {
 		return copyErr
@@ -450,7 +456,7 @@ func languageFingerprint(def Language, toolchain string) (string, error) {
 }
 
 func fileDigest(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := safefile.Open(path)
 	if err != nil {
 		return "", err
 	}
@@ -466,7 +472,7 @@ func readCompilerMessage(paths ...string) []byte {
 	var result []byte
 	const max = 16 << 10
 	for _, path := range paths {
-		data, err := os.ReadFile(path)
+		data, err := safefile.ReadLimit(path, int64(max-len(result)))
 		if err != nil || len(data) == 0 {
 			continue
 		}

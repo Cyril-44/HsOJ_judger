@@ -16,19 +16,28 @@ import (
 )
 
 type JudgeService struct {
-	Executors     *executor.Registry
-	Compiler      compiler.FileService
-	Objects       object.Registry
-	Runner        sandbox.Runner
-	GroupRunner   sandbox.GroupRunner
-	Allocator     *scheduler.CPUAllocator
-	WorkRoot      string
-	MaxConcurrent int
-	TestlibDir    string
-	TestlibSHA    string
+	Executors      *executor.Registry
+	Compiler       compiler.FileService
+	Objects        object.Registry
+	Runner         sandbox.Runner
+	GroupRunner    sandbox.GroupRunner
+	Allocator      *scheduler.CPUAllocator
+	WorkRoot       string
+	MaxConcurrent  int
+	TestlibDir     string
+	TestlibSHA     string
+	MaxFileBytes   int64
+	MaxMemoryBytes int64
+	MaxJobWall     time.Duration
 }
 
 func (s JudgeService) Judge(ctx context.Context, job judge.Job) (result judge.JobResult) {
+	wall := s.MaxJobWall
+	if wall <= 0 {
+		wall = 30 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, wall)
+	defer cancel()
 	start := time.Now()
 	result = judge.JobResult{
 		JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, SubmissionID: job.SubmissionID,
@@ -59,6 +68,12 @@ func (s JudgeService) Judge(ctx context.Context, job judge.Job) (result judge.Jo
 		result.CaseResults = emptyCases(job, "invalid job")
 		result.CaseCount = len(result.CaseResults)
 		result.Message = "invalid job"
+		return result
+	}
+	if err := s.resourcePolicy(job); err != nil {
+		result.CaseResults = emptyCases(job, err.Error())
+		result.CaseCount = len(result.CaseResults)
+		result.Message = err.Error()
 		return result
 	}
 	registry := s.Executors

@@ -10,6 +10,7 @@ import (
 	"github.com/cyril/HsOJ_judger/internal/checker"
 	"github.com/cyril/HsOJ_judger/internal/compiler"
 	"github.com/cyril/HsOJ_judger/internal/judge"
+	"github.com/cyril/HsOJ_judger/internal/safefile"
 	"github.com/cyril/HsOJ_judger/internal/sandbox"
 )
 
@@ -130,10 +131,16 @@ func linkedProgramFactory(binary string) programFactory {
 // 阶段二的结果即本测试点结果；两个程序与 interactor 的对话各算各的时限。
 func runSequentialPhases(ctx context.Context, request Request, index int, builds map[string]*compiler.FileBuild, interactorPath string) judge.CaseResult {
 	out1, phase1 := runCommPhase(ctx, request, index, judge.RoleMain, builds, interactorPath, "")
+	if out1 != "" {
+		defer os.Remove(out1)
+	}
 	if phase1.Verdict == judge.VerdictSystemError {
 		return phase1
 	}
-	_, phase2 := runCommPhase(ctx, request, index, judge.RolePartner, builds, interactorPath, out1)
+	out2, phase2 := runCommPhase(ctx, request, index, judge.RolePartner, builds, interactorPath, out1)
+	if out2 != "" {
+		defer os.Remove(out2)
+	}
 	return phase2
 }
 
@@ -274,7 +281,7 @@ func runCommPhase(ctx context.Context, request Request, index int, role string, 
 		return outPath, base
 	}
 	// 阶段答案：interactor 对 argv[2]（out1 副本）的写入是本阶段产物。
-	hostOut, outErr := copyPhaseOutput(interactorArgs, caseDir)
+	hostOut, outErr := copyPhaseOutput(interactorArgs, request.WorkRoot, interactorLimits(job, test).OutputBytes)
 	if outErr != nil {
 		base.Verdict, base.Message = judge.VerdictSystemError, "collect phase output failed"
 		return finish("")
@@ -313,21 +320,21 @@ func runCommPhase(ctx context.Context, request Request, index int, role string, 
 // copyPhaseOutput copies the interactor's argv[2] (the staged answer copy)
 // out to a host temp file so the next phase (or judging) can read it after
 // this phase's workspace is cleaned up.
-func copyPhaseOutput(interactorArgs []string, caseDir string) (string, error) {
+func copyPhaseOutput(interactorArgs []string, root string, limit int64) (string, error) {
 	if len(interactorArgs) < 2 {
 		return "", nil
 	}
 	staged := interactorArgs[1]
-	out, err := os.CreateTemp("", "comm-phase-out-")
+	out, err := os.CreateTemp(root, "comm-phase-out-")
 	if err != nil {
 		return "", err
 	}
-	defer out.Close()
-	data, err := os.ReadFile(staged)
-	if err != nil {
+	if err := out.Close(); err != nil {
+		_ = os.Remove(out.Name())
 		return "", err
 	}
-	if _, err := out.Write(data); err != nil {
+	if err := copyFileLimit(staged, out.Name(), 0600, limit); err != nil {
+		_ = os.Remove(out.Name())
 		return "", err
 	}
 	return out.Name(), nil
@@ -353,6 +360,6 @@ func clampPercent(v float64) int {
 }
 
 func readAll(path string) []byte {
-	data, _ := os.ReadFile(path)
+	data, _ := safefile.ReadLimit(path, judge.MaxCheckerBytes)
 	return data
 }

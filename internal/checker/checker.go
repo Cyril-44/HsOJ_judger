@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
+	"github.com/cyril/HsOJ_judger/internal/safefile"
 	"github.com/cyril/HsOJ_judger/internal/sandbox"
 )
 
@@ -120,11 +121,11 @@ func kindOrDefault(kind string) string {
 }
 
 type FileRequest struct {
-	InputPath    string
-	AnswerPath   string
-	ActualPath   string
-	WorkDir      string
-	PrivateDir   string
+	InputPath  string
+	AnswerPath string
+	ActualPath string
+	WorkDir    string
+	PrivateDir string
 	// ExecutablePath is the compiled testlib checker (KindTestlib only).
 	ExecutablePath string
 	Limits         judge.Limits
@@ -145,9 +146,9 @@ type Evaluator struct {
 func (e Evaluator) Check(ctx context.Context, request FileRequest) Outcome {
 	switch e.Config.Kind {
 	case "", KindDefault:
-		return defaultFiles(request)
+		return defaultFiles(ctx, request)
 	case KindToken:
-		return tokenFiles(request)
+		return tokenFiles(ctx, request)
 	case KindTestlib:
 		return e.testlib(ctx, request)
 	default:
@@ -157,18 +158,18 @@ func (e Evaluator) Check(ctx context.Context, request FileRequest) Outcome {
 
 // defaultFiles compares ignoring trailing whitespace on each line and trailing
 // newlines, which is the v3 default grading policy.
-func defaultFiles(request FileRequest) Outcome {
-	actual, err := os.Open(request.ActualPath)
+func defaultFiles(ctx context.Context, request FileRequest) Outcome {
+	actual, err := safefile.Open(request.ActualPath)
 	if err != nil {
 		return Outcome{Message: "read output failed", Fatal: true}
 	}
 	defer actual.Close()
-	expected, err := os.Open(request.AnswerPath)
+	expected, err := safefile.Open(request.AnswerPath)
 	if err != nil {
 		return Outcome{Message: "read answer failed", Fatal: true}
 	}
 	defer expected.Close()
-	if trailingEqual(actual, expected) {
+	if trailingEqual(ctx, actual, expected) {
 		return Outcome{Accepted: true, Score: 100}
 	}
 	return Outcome{Message: "output differs", Score: 0}
@@ -204,7 +205,7 @@ func (e Evaluator) testlib(ctx context.Context, request FileRequest) Outcome {
 		Program: request.ExecutablePath,
 		// testlib checkers receive [input, output, answer]: inf, ouf, ans.
 		Args: []string{request.InputPath, request.ActualPath, request.AnswerPath},
-		Dir:     dir,
+		Dir:  dir,
 		Limits: sandbox.Limits{
 			Wall: checkerTime(request.Limits), CPU: checkerTime(request.Limits),
 			MemoryBytes: maxI64(request.Limits.Memory(), int64(256<<20)), OutputBytes: 1 << 20, Processes: 16,
@@ -303,7 +304,7 @@ func sanitizeMessage(value string) string {
 }
 
 func readBounded(path string, limit int64) []byte {
-	f, err := os.Open(path)
+	f, err := safefile.Open(path)
 	if err != nil {
 		return nil
 	}
@@ -337,87 +338,168 @@ func streamsEqual(left, right io.Reader) (bool, error) {
 	}
 }
 
-// trailingEqual compares with per-line trailing whitespace stripped and
-// trailing blank lines ignored.
-func trailingEqual(actual, expected *os.File) bool {
-	leftLines, leftErr := normalizedLines(actual)
-	rightLines, rightErr := normalizedLines(expected)
-	if leftErr != nil || rightErr != nil {
-		return false
-	}
-	if len(leftLines) != len(rightLines) {
-		return false
-	}
-	for i := range leftLines {
-		if leftLines[i] != rightLines[i] {
+// trailingEqual compares line extents, keeping only a fixed-size scan buffer.
+// Long lines and millions of blank lines never allocate proportional memory.
+func trailingEqual(ctx context.Context, actual, expected *os.File) bool {
+	left, right := newExtentReader(ctx, actual), newExtentReader(ctx, expected)
+	comparator := newRangeComparator(ctx, actual, expected)
+	for {
+		a, ae, err := left.line()
+		if err != nil {
+			return false
+		}
+		b, be, err := right.line()
+		if err != nil {
+			return false
+		}
+		if ae || be {
+			if ae && be {
+				return true
+			}
+			rest, current := right, b
+			if be {
+				rest, current = left, a
+			}
+			if current.size != 0 {
+				return false
+			}
+			for {
+				next, eof, err := rest.line()
+				if err != nil || next.size != 0 {
+					return false
+				}
+				if eof {
+					return true
+				}
+			}
+		}
+		if a.size != b.size {
+			return false
+		}
+		equal, err := comparator.equal(a, b)
+		if err != nil || !equal {
 			return false
 		}
 	}
-	return true
 }
 
-func normalizedLines(file *os.File) ([]string, error) {
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	lines := make([]string, 0, 16)
-	for scanner.Scan() {
-		lines = append(lines, strings.TrimRight(scanner.Text(), " \t\r"))
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	for len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	return lines, nil
+type extent struct{ start, size int64 }
+type extentReader struct {
+	ctx    context.Context
+	reader *bufio.Reader
+	offset int64
 }
 
-func tokenFiles(request FileRequest) Outcome {
-	actual, err := os.Open(request.ActualPath)
+func newExtentReader(ctx context.Context, file *os.File) *extentReader {
+	return &extentReader{ctx: ctx, reader: bufio.NewReaderSize(io.NewSectionReader(file, 0, 1<<63-1), 64<<10)}
+}
+func (r *extentReader) line() (extent, bool, error) {
+	result := extent{start: r.offset}
+	saw := false
+	for {
+		if err := r.ctx.Err(); err != nil {
+			return result, false, err
+		}
+		data, err := r.reader.ReadSlice('\n')
+		size := len(data)
+		newline := size > 0 && data[size-1] == '\n'
+		if newline {
+			size--
+		}
+		for size > 0 && (data[size-1] == ' ' || data[size-1] == '\t' || data[size-1] == '\r') {
+			size--
+		}
+		if size > 0 {
+			result.size = r.offset - result.start + int64(size)
+		}
+		r.offset += int64(len(data))
+		saw = saw || len(data) > 0
+		if newline || err == io.EOF {
+			return result, !saw, nil
+		}
+		if err != nil && err != bufio.ErrBufferFull {
+			return result, false, err
+		}
+	}
+}
+func (r *extentReader) token() (extent, bool, error) {
+	var result extent
+	saw := false
+	for {
+		if r.offset&65535 == 0 {
+			if err := r.ctx.Err(); err != nil {
+				return result, false, err
+			}
+		}
+		ch, err := r.reader.ReadByte()
+		if err == io.EOF {
+			return result, !saw, nil
+		}
+		if err != nil {
+			return result, false, err
+		}
+		r.offset++
+		if isSpaceRune(rune(ch)) {
+			if saw {
+				return result, false, nil
+			}
+			continue
+		}
+		if !saw {
+			result.start = r.offset - 1
+			saw = true
+		}
+		result.size++
+	}
+}
+
+func tokenFiles(ctx context.Context, request FileRequest) Outcome {
+	actual, err := safefile.Open(request.ActualPath)
 	if err != nil {
 		return Outcome{Message: "read output failed", Fatal: true}
 	}
 	defer actual.Close()
-	expected, err := os.Open(request.AnswerPath)
+	expected, err := safefile.Open(request.AnswerPath)
 	if err != nil {
 		return Outcome{Message: "read answer failed", Fatal: true}
 	}
 	defer expected.Close()
-	actualCount, actualTokenErr := remainingTokens(bufio.NewReader(actual))
-	expectedCount, expectedTokenErr := remainingTokens(bufio.NewReader(expected))
+	actualCount, actualTokenErr := countTokens(newExtentReader(ctx, actual))
+	expectedCount, expectedTokenErr := countTokens(newExtentReader(ctx, expected))
 	if actualTokenErr != nil || expectedTokenErr != nil {
 		return Outcome{Message: "read checker input failed", Fatal: true}
 	}
 	if actualCount != expectedCount {
-		return Outcome{Message: fmt.Sprintf("expected %d tokens, got %d", expectedCount, actualCount), Score: 0}
+		return Outcome{Message: fmt.Sprintf("expected %d tokens, got %d", expectedCount, actualCount)}
 	}
-	if _, err := actual.Seek(0, io.SeekStart); err != nil {
-		return Outcome{Message: "read output failed", Fatal: true}
-	}
-	if _, err := expected.Seek(0, io.SeekStart); err != nil {
-		return Outcome{Message: "read answer failed", Fatal: true}
-	}
-	actualReader, expectedReader := bufio.NewReader(actual), bufio.NewReader(expected)
+	left, right := newExtentReader(ctx, actual), newExtentReader(ctx, expected)
+	comparator := newRangeComparator(ctx, actual, expected)
 	for i := int64(1); i <= actualCount; i++ {
-		left, leftEOF, leftErr := nextToken(actualReader)
-		right, rightEOF, rightErr := nextToken(expectedReader)
-		if leftErr != nil || rightErr != nil || leftEOF || rightEOF {
+		a, ae, err := left.token()
+		if err != nil || ae {
+			return Outcome{Message: "read output failed", Fatal: true}
+		}
+		b, be, err := right.token()
+		if err != nil || be {
+			return Outcome{Message: "read answer failed", Fatal: true}
+		}
+		if a.size != b.size {
+			return Outcome{Message: fmt.Sprintf("token %d differs", i)}
+		}
+		equal, err := comparator.equal(a, b)
+		if err != nil {
 			return Outcome{Message: "read checker input failed", Fatal: true}
 		}
-		if left != right {
-			return Outcome{Message: fmt.Sprintf("token %d differs", i), Score: 0}
+		if !equal {
+			return Outcome{Message: fmt.Sprintf("token %d differs", i)}
 		}
 	}
 	return Outcome{Accepted: true, Score: 100}
 }
-
-func remainingTokens(reader *bufio.Reader) (int64, error) {
-	count := int64(0)
+func countTokens(reader *extentReader) (int64, error) {
+	var count int64
 	for {
-		_, eof, err := nextToken(reader)
+		_, eof, err := reader.token()
 		if err != nil {
 			return 0, err
 		}
@@ -428,35 +510,43 @@ func remainingTokens(reader *bufio.Reader) (int64, error) {
 	}
 }
 
-func nextToken(reader *bufio.Reader) (string, bool, error) {
-	builder := strings.Builder{}
-	sawToken := false
-	for {
-		ch, _, err := reader.ReadRune()
-		if err == io.EOF {
-			if sawToken {
-				return builder.String(), false, nil
-			}
-			return "", true, nil
-		}
-		if err != nil {
-			return "", false, err
-		}
-		if isSpaceRune(ch) {
-			if sawToken {
-				return builder.String(), false, nil
-			}
-			continue
-		}
-		sawToken = true
-		builder.WriteRune(ch)
-	}
-}
-
 func isSpaceRune(ch rune) bool {
 	switch ch {
 	case ' ', '\t', '\n', '\r', '\v', '\f':
 		return true
 	}
 	return false
+}
+
+// Reuse comparison buffers across all lines/tokens; allocating per item makes
+// short-line output an allocation/GC denial of service even with bounded heap.
+type rangeComparator struct {
+	ctx         context.Context
+	left, right *os.File
+	a, b        []byte
+}
+
+func newRangeComparator(ctx context.Context, left, right *os.File) *rangeComparator {
+	return &rangeComparator{ctx: ctx, left: left, right: right, a: make([]byte, 64<<10), b: make([]byte, 64<<10)}
+}
+func (c *rangeComparator) equal(a, b extent) (bool, error) {
+	for offset := int64(0); offset < a.size; {
+		if err := c.ctx.Err(); err != nil {
+			return false, err
+		}
+		size := min(int64(len(c.a)), a.size-offset)
+		n, err := c.left.ReadAt(c.a[:size], a.start+offset)
+		if err != nil {
+			return false, err
+		}
+		m, err := c.right.ReadAt(c.b[:size], b.start+offset)
+		if err != nil {
+			return false, err
+		}
+		if n != m || !bytes.Equal(c.a[:n], c.b[:m]) {
+			return false, nil
+		}
+		offset += int64(n)
+	}
+	return true, nil
 }

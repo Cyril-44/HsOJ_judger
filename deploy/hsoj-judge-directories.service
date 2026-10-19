@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare directories on the HsOJ temporary filesystem
+DefaultDependencies=no
+Requires=var-lib-hsoj\x2djudge.mount
+After=var-lib-hsoj\x2djudge.mount
+Before=var-lib-isolate.mount hsoj-judge.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/install -d -o root -g root -m 0755 /var/lib/hsoj-judge/boxes
+ExecStart=/usr/bin/install -d -o hsoj-judge -g hsoj-judge -m 0700 /var/lib/hsoj-judge/work

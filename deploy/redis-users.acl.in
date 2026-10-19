@@ -1,0 +1,4 @@
+user default reset off
+user hsoj-admin reset on #@ADMIN_HASH@ ~* &* +@all
+user hsoj-api reset on #@API_HASH@ +ping +hello +client|setinfo +client|setname (~@JOBS@ +xadd) (~@RESULTS@ +xgroup|create +xreadgroup +xack) (~@DEAD@ +xadd)
+user hsoj-judge reset on #@JUDGE_HASH@ ~@JOBS@ ~@IDEMPOTENCY@:* +ping +hello +client|setinfo +client|setname +eval +evalsha (~@JOBS@ +xgroup|create +xreadgroup +xpending +xclaim +xautoclaim +xack) (~@RESULTS@ ~@DEAD@ +xadd) (~@IDEMPOTENCY@:* +exists +set)

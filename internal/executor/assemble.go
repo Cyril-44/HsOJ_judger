@@ -250,9 +250,5 @@ func linkSingleSourceProgram(ctx context.Context, request Request, store *FileSt
 }
 
 func copyFileSimple(source, destination string) error {
-	data, err := os.ReadFile(source)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(destination, data, 0644)
+	return copyFile(source, destination, 0644)
 }

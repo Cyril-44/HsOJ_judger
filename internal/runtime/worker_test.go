@@ -219,9 +219,9 @@ func (p *fakeDeadLetter) PublishDeadLetter(_ context.Context, _ string, message 
 
 func outputOnlyJob() judge.Job {
 	source := judge.FileEntry{ID: "11111111-0000-4000-8000-000000000001", Kind: judge.FileSource,
-		ObjectKey: "userdata/1", SHA256: zeroSHA, Bytes: 6}
+		ObjectKey: "11111111-0000-4000-8000-000000000001", SHA256: zeroSHA, Bytes: 6}
 	answer := judge.FileEntry{ID: "22222222-0000-4000-8000-000000000002", Kind: judge.FileAnswer,
-		ObjectKey: "testdata/2", SHA256: zeroSHA, Bytes: 6}
+		ObjectKey: "22222222-0000-4000-8000-000000000002", SHA256: zeroSHA, Bytes: 6}
 	return judge.Job{
 		JobID: "job", RunID: "run", Attempt: 1, SubmissionID: "submission",
 		ProblemID: "problem", ProblemType: judge.ProblemOutputOnly,
@@ -245,4 +245,30 @@ func jobMessage(t *testing.T, job judge.Job) stream.Message {
 		t.Fatal(err)
 	}
 	return stream.Message{ID: "1", Body: body}
+}
+
+type rejectingResultPublisher struct{}
+
+func (rejectingResultPublisher) PublishResult(context.Context, string, any) error {
+	return errors.New("temporary fixture failure")
+}
+
+func TestMalformedIdentifiedJobIsNotAcknowledgedBeforeItsTerminalResult(t *testing.T) {
+	job := outputOnlyJob()
+	payload, err := json.Marshal(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := stream.Message{ID: "malformed-known-identity", Body: []byte(`{"schema_version":999,"message_type":"judge.job","payload":` + string(payload) + `}`)}
+	consumer := &fakeConsumer{}
+	dead := &fakeDeadLetter{}
+	worker := testWorker(t, consumer, rejectingResultPublisher{})
+	worker.DeadLetter = dead
+	worker.PublishRetries = 1
+	if err := worker.Process(context.Background(), message); err == nil {
+		t.Fatal("failed terminal publication was ignored")
+	}
+	if len(consumer.acked) != 0 || len(dead.messages) != 1 {
+		t.Fatal("input was acknowledged without a durable terminal result")
+	}
 }

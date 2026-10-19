@@ -1,0 +1,28 @@
+[Unit]
+Description=HsOJ judge worker
+After=network-online.target redis-server.service minio.service
+Wants=network-online.target
+Requires=var-lib-hsoj\x2djudge.mount var-lib-isolate.mount
+
+[Service]
+Type=simple
+User=hsoj-judge
+Group=hsoj-judge
+SupplementaryGroups=isolate
+WorkingDirectory=/opt/hsoj-judge/current
+EnvironmentFile=/etc/hsoj/judge.env
+ExecStart=/opt/hsoj-judge/current/bin/judge-worker
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+KillMode=control-group
+TimeoutStopSec=60s
+LimitNOFILE=4096
+TasksMax=256
+MemoryHigh=512M
+MemoryMax=768M
+# isolate must retain its setuid transition and its own mount/cgroup operations.
+NoNewPrivileges=no
+
+[Install]
+WantedBy=multi-user.target

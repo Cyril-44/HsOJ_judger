@@ -5,7 +5,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
+
+var cacheMu sync.Mutex
 
 type cacheEntry struct {
 	path  string
@@ -14,11 +18,17 @@ type cacheEntry struct {
 }
 
 func PruneCache(root string, maxBytes int64, maxItems int) error {
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	return pruneCache(root, maxBytes, maxItems)
+}
+
+func pruneCache(root string, maxBytes int64, maxItems int) error {
 	if root == "" {
 		return nil
 	}
 	if maxBytes <= 0 {
-		maxBytes = int64(8 << 30)
+		maxBytes = int64(256 << 20)
 	}
 	if maxItems <= 0 {
 		maxItems = 4096
@@ -67,6 +77,10 @@ func removeCacheTempFiles(root string) error {
 		}
 		name := entry.Name()
 		if strings.HasPrefix(name, ".executable-") || strings.HasPrefix(name, ".checksum-") {
+			info, err := entry.Info()
+			if err != nil || time.Since(info.ModTime()) < time.Hour {
+				return nil
+			}
 			_ = os.Remove(path)
 		}
 		return nil

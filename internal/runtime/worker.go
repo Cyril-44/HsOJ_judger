@@ -19,6 +19,16 @@ type Reclaimer interface {
 	Reclaim(ctx context.Context) ([]stream.Message, error)
 }
 
+type LeaseConsumer interface {
+	Renew(context.Context, stream.Message) error
+	LeaseInterval() time.Duration
+	Lease(stream.Message) stream.JobLease
+}
+
+type LeasedPublisher interface {
+	PublishLeasedResultOnce(context.Context, string, judge.JobResult, stream.JobLease) (string, error)
+}
+
 type OncePublisher interface {
 	PublishResultOnce(ctx context.Context, identity string, result judge.JobResult) (string, error)
 }
@@ -104,6 +114,33 @@ func (w *Worker) defaults() {
 // input message. A malformed message is ACKed only after a dead-letter entry.
 func (w *Worker) Process(ctx context.Context, message stream.Message) error {
 	w.defaults()
+	if lease, ok := w.Consumer.(LeaseConsumer); ok {
+		if err := lease.Renew(ctx, message); err != nil {
+			return err
+		}
+		leaseCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		ctx = leaseCtx
+		interval := lease.LeaseInterval()
+		if interval <= 0 {
+			interval = time.Second
+		}
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-leaseCtx.Done():
+					return
+				case <-ticker.C:
+					if err := lease.Renew(leaseCtx, message); err != nil {
+						cancel(err)
+						return
+					}
+				}
+			}
+		}()
+	}
 	started := time.Now()
 	job, err := stream.ParseJob(message)
 	if err != nil {
@@ -116,7 +153,9 @@ func (w *Worker) Process(ctx context.Context, message stream.Message) error {
 		}
 		// Answer the API with a terminal unknown-error result when the
 		// payload carries enough identity; the dead letter stays for triage.
-		w.publishUnknownError(ctx, message, reason)
+		if err := w.publishUnknownError(ctx, message, reason); err != nil {
+			return err
+		}
 		if err := w.Consumer.Ack(ctx, message); err != nil {
 			return fmt.Errorf("dead-letter ack failed: %w", err)
 		}
@@ -136,7 +175,10 @@ func (w *Worker) Process(ctx context.Context, message stream.Message) error {
 	}
 
 	result := w.Service.Judge(ctx, job)
-	if err := w.publishResult(ctx, job, result); err != nil {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if err := w.publishResult(ctx, message, job, result); err != nil {
 		w.Metrics.PublishFails.Add(1)
 		return fmt.Errorf("result publish failed: %w", err)
 	}
@@ -181,7 +223,7 @@ func (w *Worker) deadLetter(ctx context.Context, reason string, message stream.M
 	return nil
 }
 
-func (w *Worker) publishResult(ctx context.Context, job judge.Job, result judge.JobResult) error {
+func (w *Worker) publishResult(ctx context.Context, message stream.Message, job judge.Job, result judge.JobResult) error {
 	if err := result.Validate(); err != nil {
 		return fmt.Errorf("result validation: %w", err)
 	}
@@ -195,6 +237,16 @@ func (w *Worker) publishResult(ctx context.Context, job judge.Job, result judge.
 				timer.Stop()
 				return ctx.Err()
 			case <-timer.C:
+			}
+		}
+		if consumer, ok := w.Consumer.(LeaseConsumer); ok {
+			if publisher, ok := w.Publisher.(LeasedPublisher); ok {
+				if _, err := publisher.PublishLeasedResultOnce(ctx, identity, result, consumer.Lease(message)); err == nil {
+					return nil
+				} else {
+					last = err
+				}
+				continue
 			}
 		}
 		if once, ok := w.Publisher.(OncePublisher); ok {
@@ -217,13 +269,13 @@ func (w *Worker) publishResult(ctx context.Context, job judge.Job, result judge.
 	return last
 }
 
-// publishUnknownError best-effort publishes a terminal "uke" result for a
-// message that could not be parsed. It never blocks acknowledgement: if the
-// payload carries no usable identity the dead letter is the only answer.
-func (w *Worker) publishUnknownError(ctx context.Context, message stream.Message, reason string) {
+// publishUnknownError durably publishes a terminal "uke" result when a
+// malformed message carries usable identity. Publication failure leaves the
+// input pending; messages without identity retain their dead-letter record.
+func (w *Worker) publishUnknownError(ctx context.Context, message stream.Message, reason string) error {
 	identity := stream.ParseJobIdentity(message.Body)
 	if !identity.Valid() {
-		return
+		return nil
 	}
 	now := time.Now()
 	result := judge.JobResult{
@@ -233,20 +285,9 @@ func (w *Worker) publishUnknownError(ctx context.Context, message stream.Message
 	}
 	if err := result.Validate(); err != nil {
 		w.Logger.Error("unknown-error result rejected", "error", err)
-		return
+		return nil
 	}
-	for attempt := 0; attempt < w.PublishRetries; attempt++ {
-		if err := w.Publisher.PublishResult(ctx, judge.MessageTypeJobResult, result); err == nil {
-			w.Logger.Error("published unknown-error result", "job_id", identity.JobID)
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
-		}
-	}
-	w.Logger.Error("unknown-error result publish exhausted", "job_id", identity.JobID)
+	return w.publishResult(ctx, message, judge.Job{JobID: identity.JobID, RunID: identity.RunID, Attempt: identity.Attempt}, result)
 }
 
 func truncateReason(reason string) string {

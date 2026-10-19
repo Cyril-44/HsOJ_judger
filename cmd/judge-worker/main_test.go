@@ -6,6 +6,26 @@ import (
 	"testing"
 )
 
+func TestTestlibResolvesTrustedDeploymentVersionLink(t *testing.T) {
+	root := t.TempDir()
+	version := filepath.Join(root, "release")
+	if err := os.Mkdir(version, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(version, "testlib.h"), []byte("fixture testlib"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "current")
+	if err := os.Symlink(version, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("JUDGE_TESTLIB_DIR", link)
+	dir, hash, err := prepareTestlib()
+	if err != nil || dir != version || len(hash) != 64 {
+		t.Fatalf("trusted version link was not resolved: dir=%q hash=%q err=%v", dir, hash, err)
+	}
+}
+
 func TestLoadEnv(t *testing.T) {
 	const loaded = "HSOJ_TEST_DOTENV_LOADED"
 	const existing = "HSOJ_TEST_DOTENV_EXISTING"
@@ -53,5 +73,26 @@ func TestLoadEnvInvalid(t *testing.T) {
 func TestLoadEnvUnreadable(t *testing.T) {
 	if err := loadEnv(t.TempDir()); err == nil {
 		t.Fatal("expected an error when the dotenv path is a directory")
+	}
+}
+
+func TestLoadEnvRejectsPublicOrSymlinkedSecrets(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, ".env")
+	if err := os.WriteFile(path, []byte("FAKE_SECURITY_TEST_SECRET=value\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := loadEnv(path); err == nil {
+		t.Fatal("world-readable dotenv accepted")
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "linked.env")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := loadEnv(link); err == nil {
+		t.Fatal("symlinked dotenv accepted")
 	}
 }

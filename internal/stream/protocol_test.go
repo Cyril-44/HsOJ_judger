@@ -8,7 +8,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const validV3Job = `{"job_id":"j1","submission_id":"s1","run_id":"r1","attempt":1,"problem_id":"p1","problem_type":"output_only","storage":{"kind":"minio","endpoint":"objects.test:9000","bucket":"hs-oj"},"files":[{"id":"11111111-0000-4000-8000-000000000001","kind":"source","object_key":"userdata/1","sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":0},{"id":"22222222-0000-4000-8000-000000000002","kind":"answer","object_key":"testdata/2","sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":0}],"sources":[{"role":"main","file_id":"11111111-0000-4000-8000-000000000001"}],"tests":[{"case_id":"t1","answer":"22222222-0000-4000-8000-000000000002"}]}`
+const validV3Job = `{"job_id":"j1","submission_id":"s1","run_id":"r1","attempt":1,"problem_id":"p1","problem_type":"output_only","storage":{"kind":"minio","endpoint":"objects.test:9000","bucket":"hs-oj"},"files":[{"id":"11111111-0000-4000-8000-000000000001","kind":"source","object_key":"11111111-0000-4000-8000-000000000001","sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":0},{"id":"22222222-0000-4000-8000-000000000002","kind":"answer","object_key":"22222222-0000-4000-8000-000000000002","sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":0}],"sources":[{"role":"main","file_id":"11111111-0000-4000-8000-000000000001"}],"tests":[{"case_id":"t1","answer":"22222222-0000-4000-8000-000000000002"}]}`
 
 func TestParseJobV3(t *testing.T) {
 	job, err := ParseJob(Message{ID: "1", Body: []byte(`{"schema_version":3,"message_type":"judge.job","payload":` + validV3Job + `}`)})
@@ -17,6 +17,26 @@ func TestParseJobV3(t *testing.T) {
 	}
 	if job.JobID != "j1" || job.ProblemType != "output_only" {
 		t.Fatalf("unexpected job: %+v", job)
+	}
+}
+
+func TestProtocolRejectsAllTrailingJSONAndEmptyRedisRecords(t *testing.T) {
+	body := `{"schema_version":3,"message_type":"judge.job","payload":` + validV3Job + `}`
+	for _, suffix := range []string{"]", "}", "{}", "null"} {
+		if _, err := ParseJob(Message{Body: []byte(body + suffix)}); err == nil {
+			t.Fatalf("accepted trailing %q", suffix)
+		}
+	}
+	result := judge.JobResult{JobID: "j", RunID: "r", Attempt: 1, Verdict: judge.VerdictSystemError, StartedAt: time.Now(), FinishedAt: time.Now()}
+	encoded, err := EncodeResult(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseResult(append(encoded, ']')); err == nil {
+		t.Fatal("accepted trailing result data")
+	}
+	if _, err := ParseJob(redisMessage(redis.XMessage{ID: "1-1"})); err == nil {
+		t.Fatal("accepted empty Redis record")
 	}
 }
 

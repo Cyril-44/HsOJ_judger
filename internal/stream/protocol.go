@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
@@ -33,6 +34,9 @@ func ParseJob(message Message) (judge.Job, error) {
 }
 
 func parseEnvelope(message Message) (int, string, json.RawMessage, error) {
+	if len(message.Body) > MaxMessageBytes {
+		return 0, "", nil, errors.New("job envelope exceeds byte limit")
+	}
 	if len(message.Body) == 0 {
 		return 0, "", nil, fmt.Errorf("message %q has empty body", message.ID)
 	}
@@ -42,7 +46,7 @@ func parseEnvelope(message Message) (int, string, json.RawMessage, error) {
 	if err := dec.Decode(&envelope); err != nil {
 		return 0, "", nil, fmt.Errorf("message %q has invalid envelope: %w", message.ID, err)
 	}
-	if dec.More() {
+	if err := dec.Decode(new(any)); err != io.EOF {
 		return 0, "", nil, fmt.Errorf("message %q has trailing envelope data", message.ID)
 	}
 	if len(envelope.Payload) == 0 {
@@ -83,12 +87,20 @@ func EncodeResult(result judge.JobResult) ([]byte, error) {
 	})
 }
 
+const MaxMessageBytes = 16 << 20
+
 func ParseResult(data []byte) (judge.JobResult, error) {
+	if len(data) > MaxMessageBytes {
+		return judge.JobResult{}, errors.New("result envelope exceeds byte limit")
+	}
 	var envelope Envelope
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&envelope); err != nil {
 		return judge.JobResult{}, err
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return judge.JobResult{}, errors.New("trailing result envelope data")
 	}
 	if envelope.SchemaVersion != judge.SchemaVersion || envelope.MessageType != judge.MessageTypeJobResult {
 		return judge.JobResult{}, errors.New("invalid result envelope")
@@ -99,7 +111,7 @@ func ParseResult(data []byte) (judge.JobResult, error) {
 	if err := payloadDecoder.Decode(&result); err != nil {
 		return judge.JobResult{}, err
 	}
-	if payloadDecoder.More() {
+	if err := payloadDecoder.Decode(new(any)); err != io.EOF {
 		return judge.JobResult{}, errors.New("trailing result payload data")
 	}
 	if err := result.Validate(); err != nil {
@@ -126,9 +138,9 @@ func (i JobIdentity) Valid() bool {
 // !Valid as "cannot answer this message".
 func ParseJobIdentity(body []byte) JobIdentity {
 	var probe struct {
-		JobID   string `json:"job_id"`
-		RunID   string `json:"run_id"`
-		Attempt int    `json:"attempt"`
+		JobID   string          `json:"job_id"`
+		RunID   string          `json:"run_id"`
+		Attempt int             `json:"attempt"`
 		Payload json.RawMessage `json:"payload"`
 	}
 	if err := json.Unmarshal(body, &probe); err != nil {

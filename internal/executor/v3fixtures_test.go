@@ -3,8 +3,8 @@ package executor
 import (
 	"context"
 	"crypto/sha256"
-	"fmt"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -39,7 +39,7 @@ func (f *fakeStore) put(content []byte) judge.FileEntry {
 	f.objects[id] = append([]byte(nil), content...)
 	sum := sha256.Sum256(content)
 	return judge.FileEntry{
-		ID: id, Kind: "unset", ObjectKey: "testdata/" + id,
+		ID: id, Kind: "unset", ObjectKey: id,
 		SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(content)),
 	}
 }
@@ -156,4 +156,3 @@ func testlibSHAForTest() string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
-

@@ -23,6 +23,7 @@ import (
 	"github.com/cyril/HsOJ_judger/internal/object"
 	"github.com/cyril/HsOJ_judger/internal/observability"
 	"github.com/cyril/HsOJ_judger/internal/runtime"
+	"github.com/cyril/HsOJ_judger/internal/safefile"
 	"github.com/cyril/HsOJ_judger/internal/sandbox"
 	"github.com/cyril/HsOJ_judger/internal/scheduler"
 	"github.com/cyril/HsOJ_judger/internal/stream"
@@ -32,6 +33,10 @@ import (
 
 func main() {
 	logger := observability.StdLogger{Logger: log.Default()}
+	if os.Geteuid() == 0 {
+		logger.Error("judge worker must run as an unprivileged OS user; isolate supplies its own privileged helper")
+		os.Exit(2)
+	}
 	if err := loadEnv(".env"); err != nil {
 		logger.Error("cannot load .env; check file permissions and syntax")
 		os.Exit(2)
@@ -43,9 +48,11 @@ func main() {
 	}
 	options, err := redis.ParseURL(redisURL)
 	if err != nil {
-		logger.Error("invalid REDIS_URL", "error", err)
+		// URL parsing errors can include the original username/password.
+		logger.Error("invalid REDIS_URL; expected a valid redis:// or rediss:// connection URI")
 		os.Exit(2)
 	}
+	options.ContextTimeoutEnabled = true
 	client := redis.NewClient(options)
 	defer client.Close()
 
@@ -95,7 +102,7 @@ func main() {
 		os.Exit(1)
 	}
 	if err := compiler.PruneCache(cacheRoot,
-		int64(envInt("JUDGE_COMPILE_CACHE_MAX_BYTES", 8<<30)),
+		int64(envInt("JUDGE_COMPILE_CACHE_MAX_BYTES", 256<<20)),
 		envInt("JUDGE_COMPILE_CACHE_MAX_ITEMS", 4096),
 	); err != nil {
 		logger.Error("prune compile cache failed", "error", err)
@@ -103,7 +110,9 @@ func main() {
 	}
 	compilerService := compiler.FileService{
 		Runner: runner, CacheRoot: cacheRoot, Languages: definitions,
-		ToolchainTag: envOr("JUDGE_TOOLCHAIN_TAG", defaultToolchainTag()),
+		ToolchainTag:  envOr("JUDGE_TOOLCHAIN_TAG", defaultToolchainTag()),
+		CacheMaxBytes: int64(envInt("JUDGE_COMPILE_CACHE_MAX_BYTES", 256<<20)),
+		CacheMaxItems: envInt("JUDGE_COMPILE_CACHE_MAX_ITEMS", 4096),
 	}
 	maxConcurrent := envInt("JUDGE_MAX_CONCURRENT_CASES", 1)
 	if maxConcurrent > len(cpus) {
@@ -121,12 +130,15 @@ func main() {
 	}
 	service := runtime.JudgeService{
 		Executors: executorRegistry(), Compiler: compilerService,
-		Objects:   object.NewRegistry(minioLoader),
-		Runner:    runner, GroupRunner: groupRunner, Allocator: scheduler.NewCPUAllocator(cpus),
+		Objects: object.NewRegistry(minioLoader),
+		Runner:  runner, GroupRunner: groupRunner, Allocator: scheduler.NewCPUAllocator(cpus),
 		WorkRoot: workRoot, MaxConcurrent: maxConcurrent,
 		TestlibDir: testlibDir, TestlibSHA: testlibSHA,
+		MaxFileBytes:   int64(envInt("JUDGE_MAX_FILE_BYTES", 1<<30)),
+		MaxMemoryBytes: int64(envInt("JUDGE_MAX_MEMORY_BYTES", 1<<30)),
+		MaxJobWall:     envDuration("JUDGE_MAX_JOB_WALL", 30*time.Minute),
 	}
-	consumerName := envOr("JUDGE_CONSUMER", hostname())
+	consumerName := envOr("JUDGE_CONSUMER", hostname()+"-"+strconv.Itoa(os.Getpid()))
 	consumer := &stream.RedisConsumer{
 		Client: client, Stream: jobStream, Group: group, Consumer: consumerName,
 		ClaimAfter: envDuration("JUDGE_CLAIM_AFTER", time.Minute),
@@ -154,11 +166,34 @@ func main() {
 // loadEnv preserves existing environment variables and allows deployments
 // configured entirely through the environment to omit the file.
 func loadEnv(path string) error {
-	err := godotenv.Load(path)
+	f, err := safefile.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Getuid() || info.Mode().Perm()&0077 != 0 {
+		return errors.New("dotenv must belong to the worker user and deny group/other access")
+	}
+	values, err := godotenv.Parse(f)
+	if err != nil {
+		return err
+	}
+	for key, value := range values {
+		if _, exists := os.LookupEnv(key); !exists {
+			if err := os.Setenv(key, value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func executorRegistry() *executor.Registry {
@@ -166,7 +201,7 @@ func executorRegistry() *executor.Registry {
 }
 
 func createGroup(ctx context.Context, client *redis.Client, streamName, group string) error {
-	err := client.XGroupCreateMkStream(ctx, streamName, group, "$").Err()
+	err := client.XGroupCreateMkStream(ctx, streamName, group, "0-0").Err()
 	if err == nil {
 		return nil
 	}
@@ -346,7 +381,6 @@ func validateCPUs(cpus []int) error {
 	return nil
 }
 
-
 func preparePrivateRoot(raw string) error {
 	if raw == "" {
 		return errors.New("root is required")
@@ -368,6 +402,9 @@ func preparePrivateRoot(raw string) error {
 	}
 	if resolved, err := filepath.EvalSymlinks(root); err != nil || resolved != root {
 		return errors.New("root must not contain a symlink")
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != os.Getuid() {
+		return errors.New("root must belong to the worker OS user")
 	}
 	if err := os.Chmod(root, 0700); err != nil {
 		return err
@@ -400,10 +437,17 @@ func configureStorage() (*object.MinioLoader, error) {
 	if accessKey == "" || secretKey == "" {
 		return nil, errors.New("JUDGE_S3_ACCESS_KEY and JUDGE_S3_SECRET_KEY are required")
 	}
+	endpoint := strings.TrimSpace(os.Getenv("JUDGE_S3_ENDPOINT"))
+	bucket := strings.TrimSpace(os.Getenv("JUDGE_S3_BUCKET"))
+	secure, err := strconv.ParseBool(envOr("JUDGE_S3_USE_SSL", "true"))
+	if endpoint == "" || bucket == "" || err != nil {
+		return nil, errors.New("JUDGE_S3_ENDPOINT, JUDGE_S3_BUCKET and valid JUDGE_S3_USE_SSL are required")
+	}
 	return &object.MinioLoader{
-		AccessKey: accessKey,
-		SecretKey: secretKey,
-		Region:    envOr("JUDGE_S3_REGION", ""),
+		AccessKey:  accessKey,
+		SecretKey:  secretKey,
+		Region:     envOr("JUDGE_S3_REGION", ""),
+		Storage:    judge.StorageSpec{Kind: judge.StorageMinio, Endpoint: endpoint, Bucket: bucket, UseSSL: secure},
 		GetTimeout: envDuration("JUDGE_S3_GET_TIMEOUT", 60*time.Second),
 	}, nil
 }
@@ -418,6 +462,13 @@ func prepareTestlib() (string, string, error) {
 			return "", "", err
 		}
 	}
+	// Resolve the trusted deployment's version link once. File copies crossing
+	// the workspace boundary deliberately reject links in every path component.
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", "", fmt.Errorf("testlib directory is unavailable: %w", err)
+	}
+	dir = resolved
 	header := filepath.Join(dir, "testlib.h")
 	data, err := os.ReadFile(header)
 	if err != nil {

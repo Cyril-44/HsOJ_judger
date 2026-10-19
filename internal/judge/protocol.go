@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"time"
@@ -105,7 +106,6 @@ const (
 
 var (
 	safeIDPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
-	objectKeySafe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,511}$`)
 	headerNameSafe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(h|hpp|hh)$`)
 	endpointPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}$`)
 	uuidPattern     = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -363,7 +363,7 @@ func Decode(data []byte) (Job, error) {
 	if err := dec.Decode(&j); err != nil {
 		return Job{}, fmt.Errorf("decode judge job: %w", err)
 	}
-	if dec.More() {
+	if err := dec.Decode(new(any)); err != io.EOF {
 		return Job{}, errors.New("trailing data after judge job")
 	}
 	return j, nil
@@ -436,8 +436,7 @@ func (j Job) Validate() error {
 		if !validFileKind(entry.Kind) {
 			return fmt.Errorf("file %s has unsupported kind %q", shortID(entry.ID), entry.Kind)
 		}
-		if !objectKeySafe.MatchString(entry.ObjectKey) || strings.Contains(entry.ObjectKey, "//") ||
-			strings.Contains(entry.ObjectKey, "..") {
+		if entry.ObjectKey != entry.ID {
 			return fmt.Errorf("file %s has an unsafe object key", shortID(entry.ID))
 		}
 		if err := validateDigest(entry.SHA256); err != nil {
@@ -825,7 +824,7 @@ func (r *JobResult) Validate() error {
 		}
 		switch c.Verdict {
 		case VerdictAccepted, VerdictWrongAnswer, VerdictTimeLimit, VerdictMemoryLimit,
-			VerdictOutputLimit, VerdictRuntimeError, VerdictCompileError, VerdictSystemError:
+			VerdictOutputLimit, VerdictRuntimeError, VerdictCompileError, VerdictSystemError, VerdictSkipped:
 		default:
 			return fmt.Errorf("case_results[%d] has invalid verdict %q", i, c.Verdict)
 		}

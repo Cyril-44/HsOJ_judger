@@ -2,7 +2,9 @@ package object
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -19,39 +21,63 @@ type MinioLoader struct {
 	AccessKey string
 	SecretKey string
 	Region    string
+	// Storage is pinned by the operator, never selected by a queue message.
+	Storage judge.StorageSpec
 	// Transport timeouts keep a stalled object store from wedging a worker.
 	GetTimeout time.Duration
 
-	mu      sync.Mutex
-	clients map[string]*minio.Client
+	mu       sync.Mutex
+	instance *minio.Client
 }
 
 func (m *MinioLoader) Kind() string { return judge.StorageMinio }
 
 func (m *MinioLoader) client(storage judge.StorageSpec) (*minio.Client, error) {
+	if m.Storage.Kind != judge.StorageMinio || m.Storage.Endpoint == "" || m.Storage.Bucket == "" || storage != m.Storage {
+		return nil, errors.New("job storage does not match worker storage")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.clients == nil {
-		m.clients = make(map[string]*minio.Client)
-	}
-	key := storage.Endpoint + "|" + storage.Bucket + "|" + fmt.Sprint(storage.UseSSL)
-	if client, ok := m.clients[key]; ok {
-		return client, nil
+	if m.instance != nil {
+		return m.instance, nil
 	}
 	region := m.Region
 	if region == "" {
 		region = "us-east-1"
 	}
+	transport, err := minio.DefaultTransport(storage.UseSSL)
+	if err != nil {
+		return nil, err
+	}
+	// Private storage connections must not inherit ambient HTTP proxies.
+	transport.Proxy = nil
+	scheme := "http"
+	if storage.UseSSL {
+		scheme = "https"
+	}
 	client, err := minio.New(storage.Endpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(m.AccessKey, m.SecretKey, ""),
-		Secure: storage.UseSSL,
-		Region: region,
+		Creds:     credentials.NewStaticV4(m.AccessKey, m.SecretKey, ""),
+		Secure:    storage.UseSSL,
+		Region:    region,
+		Transport: pinnedTransport{base: transport, endpoint: storage.Endpoint, scheme: scheme},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("storage client for %s: %w", storage.Endpoint, err)
 	}
-	m.clients[key] = client
+	m.instance = client
 	return client, nil
+}
+
+type pinnedTransport struct {
+	base             http.RoundTripper
+	endpoint, scheme string
+}
+
+func (t pinnedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Host != t.endpoint || req.URL.Scheme != t.scheme || req.URL.User != nil {
+		return nil, errors.New("storage request left configured endpoint")
+	}
+	return t.base.RoundTrip(req)
 }
 
 func (m *MinioLoader) Load(ctx context.Context, storage judge.StorageSpec, entry judge.FileEntry, destination string) error {

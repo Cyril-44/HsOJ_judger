@@ -1,0 +1,167 @@
+# 本机评测服务加固部署与维护
+
+这是对 HsOJ 现有代码的本地检查和必要安全回归测试。权限测试使用独立的临时 Redis；文件存储工具测试使用本地模拟服务，没有修改业务桶中的对象。
+
+## 当前状态
+
+本机已完成切换，并于 2026-10-19 复核：独立系统用户 `hsoj-judge`、MinIO 只读身份、Redis 持久化 ACL、容量受限的工作文件系统和系统级 Worker 服务均已生效。API 健康检查为 200，任务与结果交付组的 pending、lag 均为 0。旧个人用户 Worker 服务已停用。
+
+当前版本为 `/opt/hsoj-judge/releases/hardening-2026-10-18-r2`，由 `/opt/hsoj-judge/current` 指向。初始版本与切换记录保留在私人维护目录中。实际结果、验证范围和限制见 [加固成果记录](../docs/hardening-2026-10-19.md)。
+
+本次临时免密 sudo 授权已撤销并归档；以下管理员维护命令恢复使用正常的 sudo 认证。
+
+API 支持带账户密码的 `redis://`，以及校验证书的 `rediss://`；解析失败不打印连接密码。本机 Redis 仍仅在回环地址提供服务。
+
+私人部署包已准备在 `/home/cyril/.local/share/hsoj-maintenance/hardening-2026-10-14`，目录 `0700`，凭据文件 `0600`。密码随机生成；不要提交或展示这些文件。MinIO 维护工具使用独立 Go 模块，不增加 Worker 的管理 SDK 依赖，也不会下载或替换 MinIO server。
+
+## 日常服务管理
+
+| 服务 | systemd 范围 | 状态命令 |
+| --- | --- | --- |
+| API | `cyril` 用户级 | `systemctl --user status hsoj-api.service` |
+| 评测 Worker | 系统级，专用账户 `hsoj-judge` | `systemctl status hsoj-judge.service` |
+| 旧 Worker | 用户级，已停用 | `systemctl --user status hsoj-judge-worker.service` |
+
+```bash
+# 当前评测服务的日志与重启。
+journalctl -u hsoj-judge.service -f
+sudo systemctl restart hsoj-judge.service
+
+# API 的日志与重启。
+journalctl --user -u hsoj-api.service -f
+systemctl --user restart hsoj-api.service
+```
+
+旧用户级 Worker 使用开发目录的环境配置，缺少生产 Redis 身份，手动启动会出现 `NOAUTH Authentication required` 重启循环。本机已停止并禁用它，并在 `~/.config/systemd/user/hsoj-judge-worker.service.d/80-system-worker.conf` 中加入：
+
+```ini
+[Unit]
+ConditionPathExists=!/etc/systemd/system/hsoj-judge.service
+```
+
+因此，系统级配置存在时，误启动旧 Worker 会被跳过。主机回滚脚本会归档系统级 unit，条件随后允许恢复旧服务；它不会修改 Redis 认证策略来迁就旧配置。原用户 unit 和本次操作记录保留在 `~/.local/share/hsoj-maintenance/worker-service-recovery-20261019T161147350811Z/`。
+
+## 切换后的配置
+
+| 项目 | 配置 |
+| --- | --- |
+| Worker 身份 | `hsoj-judge`，禁止登录，加入 `isolate` 组 |
+| 程序与语言定义 | `/opt/hsoj-judge/releases/<部署包名>`，root 拥有；`current` 指向本次版本 |
+| Worker 凭据 | `/etc/hsoj/judge.env`，root 拥有，`0600`，由 systemd 注入 |
+| MinIO | 独立账户，仅允许 `hsoj-files` 的 `GetObject`、`GetBucketLocation` |
+| Redis | API、Worker、管理员三个账户；关闭匿名访问，仍仅监听回环地址 |
+| Redis 数据范围 | 当前配置的任务、结果、异常记录流和结果去重键；按角色分别授权 |
+| 文件容量 | 工作文件、编译缓存、isolate box 目录共享 2 GiB tmpfs，最多 65536 个 inode |
+| 编译缓存 | 256 MiB、4096 项；计入总容量 |
+| Worker 主进程 | 内存高水位 512 MiB、上限 768 MiB，最多 256 个任务/线程，4096 个文件描述符 |
+| isolate | 保留 setuid 功能；固定 box 900–915；并发测试点数 1 |
+
+`MemoryMax` 约束 Worker 所在 cgroup；沙箱程序使用 isolate 自己的 cgroup 和逐次资源限额，它不是所有评测进程的总内存限额。isolate 内部 `/tmp` 使用其自己的 tmpfs，并受沙箱内存限额约束。
+
+2 GiB tmpfs 不会预分配全部内存；大型题目超过文件预算时会得到资源不足诊断，原始文件仍在 MinIO。它保留运行编译产物所需的执行能力，使用 `nosuid,nodev`。当前 setuid isolate 不能配合 `NoNewPrivileges=yes`。
+
+挂载覆盖 `/var/lib/isolate` 的原目录，切换前必须没有正在运行的 isolate 程序；原目录内容保留，回滚卸载后恢复可见。工作文件和编译缓存是临时数据，重启后重新生成。业务数据库、桶对象和队列历史保留。
+
+## 首次安装命令（本机已执行）
+
+下面记录的是首次切换流程，不能在已经完成切换的本机重复执行 `apply-host.sh`。脚本针对切换前的主机状态：`cyril` UID 1000，API 端口 8080，Redis 8.0.5 位于回环地址 6379、DB 0，只有默认账户，快照为 `/var/lib/redis/dump.rdb`。它会在修改前核对主机配置及专用 Redis 的数据范围；不符合就中止。
+
+本次部署包和维护工具已生成。先复制到 root 独占的目录，然后读取服务器已有管理员凭据，创建新只读账户。**此命令可以重复执行；此前报暂存目录已存在，也直接重新执行同一条命令，不需要清理目录或生成新凭据。**
+
+```bash
+sudo bash /home/cyril/HsOJ/judger/deploy/stage.sh \
+  /home/cyril/.local/share/hsoj-maintenance/hardening-2026-10-14
+```
+
+**必须等账户创建及验证成功后再继续。** 新权限允许读取对象，禁止列举及账户管理；创建与授权记录写入 `minio-account.json.operations.jsonl`，不记录密码。重复执行时先核对部署包身份和凭据，保留已加载的管理员凭据、Worker 凭据及日志；只有缺失的创建或授权步骤会继续执行。维护工具更新时，旧程序保存在暂存目录的 `.stage-history` 中；不会重新设置已有账户的密码。不同部署包、不同权限策略或无法确认来源的同名账户会中止并保留现场。
+
+管理员读取脚本支持 `/etc/default/minio` 中的 `MINIO_ROOT_USER`、`MINIO_ROOT_PASSWORD` 及相应 `_FILE` 配置，也会继续读取 `MINIO_CONFIG_ENV_FILE` 指向的环境文件；限制层数并检查循环引用，不执行 shell 表达式。本机实际凭据来自 `/etc/minio/config.env`。若服务后来使用其他凭据来源，先在 root 独占的 `minio-account.json` 中配置正确管理员身份，再重新执行 `stage.sh`；不要改 Worker 身份字段。创建中途失败时保留账户与记录，使用同一部署包续跑。
+
+若只是管理员凭据读取失败、账户尚未创建，可用以下命令编辑私人设置并继续；密码留在本机文件中：
+
+```bash
+sudoedit /var/lib/hsoj-maintenance/staging/hardening-2026-10-14/minio-account.json
+sudo bash /home/cyril/HsOJ/judger/deploy/stage.sh \
+  /home/cyril/.local/share/hsoj-maintenance/hardening-2026-10-14
+```
+
+空闲时执行主机切换：
+
+```bash
+sudo bash /home/cyril/HsOJ/judger/deploy/apply-host.sh \
+  /var/lib/hsoj-maintenance/staging/hardening-2026-10-14
+```
+
+脚本先检查队列、Redis 数据范围、MinIO 身份及程序校验和，随后备份配置并停止旧服务；再次确认交付组空闲后保存 Redis 快照。它安装专用账户、程序、凭据、挂载及系统服务，在新身份下运行一次真实 isolate 普通程序，再持久化 Redis ACL，恢复队列并启动 API 和新 Worker。旧个人账户的 Worker 服务停用。
+
+有未完成的队列任务时会中止；错误时尝试自动回滚并输出私人备份位置。切换有短暂服务中断，适合空闲维护时段。脚本不改变 PostgreSQL 结构，不清理桶、不删除或裁剪流。
+
+## 验证
+
+```bash
+systemctl --user is-active hsoj-api.service
+sudo systemctl is-active hsoj-judge.service
+sudo systemctl show hsoj-judge.service -p User -p MainPID -p MemoryMax -p TasksMax
+findmnt -o TARGET,SOURCE,FSTYPE,SIZE,OPTIONS /var/lib/hsoj-judge
+findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS /var/lib/isolate
+df -h /var/lib/hsoj-judge
+df -i /var/lib/hsoj-judge
+curl --fail --silent --show-error http://127.0.0.1:8080/healthz
+
+# 预期 NOAUTH，表明新连接必须认证。
+redis-cli PING
+
+# 仅查询权限，不写入桶对象。
+sudo /var/lib/hsoj-maintenance/staging/hardening-2026-10-14/minio-account verify \
+  /var/lib/hsoj-maintenance/staging/hardening-2026-10-14/minio-account.json
+```
+
+已使用安装后的二进制和 `hsoj-judge` 身份完成 8 个真实 isolate 评测样例，覆盖 C、C++、Python 正常结果，以及错误答案、编译错误、超时、输出超限和缓存复用。验证使用独立 Redis、虚构文件和本地 HTTP 文件服务，不向业务队列或桶写入样例；实际文件回收边界测试也已通过。执行方法见 [CI 说明](../ci/README.md)。
+
+MinIO 权限检查会查询一个不同于当前身份的测试账户，确认账户管理权限被拒绝；AIStor 允许查询自身信息，不能以该操作判断是否拥有管理员权限。
+
+实际业务题目从网页提交到 API 的流程未在本轮新增模拟提交。本轮没有主动重启整机，已经验证服务依赖、实际挂载和服务启动。
+
+## 回滚
+
+本次私人备份目录为 `/var/lib/hsoj-maintenance/hardening-2026-10-14`。需要恢复时：
+
+```bash
+sudo bash /var/lib/hsoj-maintenance/hardening-2026-10-14/rollback-host.sh \
+  /var/lib/hsoj-maintenance/hardening-2026-10-14
+```
+
+成功部署后的回滚先检查空闲窗口，再停止服务、保存当前 Redis 数据、恢复原 Redis 配置、卸载临时文件系统、恢复旧 Worker 和现有 API。它不恢复旧数据库或旧队列快照，避免覆盖切换之后的新业务数据。新配置移入私人备份；系统账户、MinIO 账户、版本目录和操作记录保留。回滚也会恢复切换前的匿名 Redis 设置。
+
+## 以后重新准备
+
+本次文件已存在，不能重复覆盖；新包使用新的时间戳目录。生成器要求切换前的匿名本机 Redis；已经切换的主机应更新现有 root 配置并保留备份，不重复首次安装脚本。
+
+```bash
+cd /home/cyril/HsOJ/judger
+task_bundle="$HOME/.local/share/hsoj-maintenance/hardening-$(date -u +%Y%m%dT%H%M%S)"
+go build -o bin/judge-worker ./cmd/judge-worker
+python3 deploy/prepare.py "$task_bundle"
+cd deploy/minio-account
+go build -o "$task_bundle/minio-account" .
+```
+
+生成器依赖 PyYAML，本机已安装。方案使用现有 Redis CLI、systemd、isolate 与语言编译器，不安装或更新 MinIO server。
+
+## 本地验证
+
+API 配置、启动、Redis 认证/TLS及密码隐藏回归已通过。Redis ACL 测试在独立实例中验证真实消费、续租、去重发布及确认，验证跨角色限制以及禁止清空、删除、裁剪、改配置和访问其他键。
+
+部署检查测试覆盖未读取/未确认的交付、其他数据库和其他应用数据、systemd 启动依赖。MinIO 工具使用本地模拟服务，验证所有检查请求只读且使用新 Worker 身份。
+
+```bash
+cd /home/cyril/HsOJ/judger
+bash ci/deploy/run.sh
+go test -race ./ci/security -run TestDeploymentACLAllowsDeliveryAndLimitsEachIdentity -count=1
+```
+
+普通 CI 不执行主机切换。systemd 模板验证在临时目录将尚未安装的程序路径替换为普通测试程序；管理员安装时再次验证真正程序路径。本机管理员安装、实际挂载、新身份下的真实程序评测均已完成。`ci/deploy/verify_installed.py` 是需要明确以管理员身份运行的额外本机验证入口。
+
+Worker 与独立维护工具的可达依赖扫描均通过。扫描仍报告未使用模块中的条目，不代表所有传递依赖都没有已知问题。
+
+参考：[Redis ACL 官方文档](https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/)、[MinIO 用户与权限官方说明](https://github.com/minio/minio/blob/master/docs/multi-user/README.md)、本机 `/etc/isolate` 及本地回归结果。

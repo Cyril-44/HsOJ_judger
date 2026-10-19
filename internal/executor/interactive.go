@@ -343,9 +343,6 @@ func makePipePair() (*pipeEnd, *pipeEnd, func(), error) {
 }
 
 func stageProgramIn(build *compiler.FileBuild, dir string) (string, []string, error) {
-	saved := build.WorkDir
-	build.WorkDir = dir
-	defer func() { build.WorkDir = saved }()
 	return stageProgram(build, dir)
 }
 

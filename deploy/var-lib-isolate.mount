@@ -1,0 +1,14 @@
+[Unit]
+Description=Isolate boxes on the bounded HsOJ filesystem
+Requires=var-lib-hsoj\x2djudge.mount hsoj-judge-directories.service
+After=var-lib-hsoj\x2djudge.mount hsoj-judge-directories.service
+Before=hsoj-judge.service
+
+[Mount]
+What=/var/lib/hsoj-judge/boxes
+Where=/var/lib/isolate
+Type=none
+Options=bind
+
+[Install]
+WantedBy=multi-user.target

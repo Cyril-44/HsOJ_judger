@@ -226,8 +226,11 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	fileIOMissing := false
 	if fileIO != nil {
 		// 把程序写出的输出文件搬到 contestant 输出位置，评测管道不变。
-		if copyErr := copyFileSimple(filepath.Join(runDir, fileIO.Output), actual); copyErr != nil {
+		if copyErr := copyFileLimit(filepath.Join(runDir, fileIO.Output), actual, 0600, limits.Output()); copyErr != nil {
 			fileIOMissing = true
+			if errors.Is(copyErr, errSize) {
+				result.OutputLimit = true
+			}
 		}
 	}
 	base.TimeMS = milliseconds(result.Elapsed)

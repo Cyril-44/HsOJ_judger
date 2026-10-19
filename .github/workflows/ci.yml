@@ -1,0 +1,13 @@
+name: Judge validation
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install local queue fixture dependency
+        run: sudo apt-get update && sudo apt-get install -y redis-server
+      - run: bash ci/run.sh

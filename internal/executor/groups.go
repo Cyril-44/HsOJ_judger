@@ -70,6 +70,26 @@ func runGroupedCases(ctx context.Context, request Request, runCase func(context.
 	results := make([]judge.CaseResult, len(job.Tests))
 	passed := make(map[int]bool)
 	fatal := false
+	var artifacts sync.Mutex
+	remaining := 1 << 20
+	original := runCase
+	runCase = func(ctx context.Context, index int) judge.CaseResult {
+		result := original(ctx, index)
+		artifacts.Lock()
+		defer artifacts.Unlock()
+		truncated := false
+		for _, text := range []*string{&result.Output, &result.Feed, &result.Stderr, &result.CheckerMessage, &result.Message} {
+			if len(*text) > remaining {
+				*text = trimPartialRune((*text)[:remaining])
+				truncated = true
+			}
+			remaining -= len(*text)
+		}
+		if truncated {
+			result.Message = noteArtifactTruncation(result.Message, "job text budget")
+		}
+		return result
+	}
 	for _, group := range planGroups(job.Tests) {
 		if fatal {
 			for _, i := range group.indices {

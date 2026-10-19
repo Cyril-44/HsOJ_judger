@@ -69,20 +69,8 @@
       "pattern": "^[0-9a-f]{64}$"
     },
     "object-key": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 512,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*$",
-      "not": {
-        "anyOf": [
-          {
-            "pattern": "//"
-          },
-          {
-            "pattern": "\\.\\."
-          }
-        ]
-      }
+      "$ref": "#/$defs/uuid",
+      "description": "Flat immutable object UUID; must equal the file id."
     },
     "header-name": {
       "type": "string",
@@ -564,7 +552,8 @@
             "output_limit_exceeded",
             "runtime_error",
             "compile_error",
-            "system_error"
+            "system_error",
+            "skipped"
           ]
         },
         "score": {
