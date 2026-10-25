@@ -14,6 +14,10 @@ API 支持带账户密码的 `redis://`，以及校验证书的 `rediss://`；�
 
 私人部署包已准备在 `/home/cyril/.local/share/hsoj-maintenance/hardening-2026-10-14`，目录 `0700`，凭据文件 `0600`。密码随机生成；不要提交或展示这些文件。MinIO 维护工具使用独立 Go 模块，不增加 Worker 的管理 SDK 依赖，也不会下载或替换 MinIO server。
 
+## 实时评测与并行配置
+
+逐点进度、单核/多核切换、CPU 编号和现有服务的版本更新见 [实时评测与并行执行](../docs/realtime-judging.md)。后续版本更新使用 `install-release.py`，无需重复运行首次安装的主机切换流程。
+
 ## 日常服务管理
 
 | 服务 | systemd 范围 | 状态命令 |

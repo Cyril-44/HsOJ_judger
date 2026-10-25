@@ -34,7 +34,7 @@ func ParseJob(message Message) (judge.Job, error) {
 }
 
 func parseEnvelope(message Message) (int, string, json.RawMessage, error) {
-	if len(message.Body) > MaxMessageBytes {
+	if len(message.Body) > MaxJobMessageBytes {
 		return 0, "", nil, errors.New("job envelope exceeds byte limit")
 	}
 	if len(message.Body) == 0 {
@@ -87,12 +87,9 @@ func EncodeResult(result judge.JobResult) ([]byte, error) {
 	})
 }
 
-const MaxMessageBytes = 16 << 20
+const MaxJobMessageBytes = 16 << 20
 
 func ParseResult(data []byte) (judge.JobResult, error) {
-	if len(data) > MaxMessageBytes {
-		return judge.JobResult{}, errors.New("result envelope exceeds byte limit")
-	}
 	var envelope Envelope
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()

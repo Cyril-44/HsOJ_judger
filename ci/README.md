@@ -2,6 +2,11 @@
 
 保留实际协议解析、文件完整性和路径边界、评分依赖、编译与执行器测试，并启用并发竞态检查。对象必须使用文件 UUID 作为桶内键；任务不携带 MinIO 凭证。Linux 沙箱功能测试按各自环境条件运行，缺少内核能力时会明确跳过。
 
+执行器回归实际编译运行三种通信模式：双源码、同源码编译一次依次启动两次，以及普通单次交互。
+一个 interactor 在 A/B 之间保留状态，选手目录和管道相互独立，B 的时限从实际启动计算。
+检查 A/B CPU 用时、A+B 总和、峰值内存、完整大输出、错误回复和可选 harness；不会启动已部署 Worker。
+`TestCommunicationTemplates` 直接使用 `examples/communication/` 中三个独立交互器和样例。
+
 `ci/security` 使用本地临时数据验证文件回收、对象存储目标限制、并发下载去重、检查器内存和缓存容量。队列测试启动独立的 `redis-server`，仅监听私有 UNIX socket，不连接业务 Redis。运行环境需安装 Python 3、C++ 编译器与 redis-server。
 
 入口同时执行 `go vet`、构建与固定版本的 `govulncheck`（扫描生产 Worker 的可达调用）。扫描器读取公开漏洞数据库。
@@ -10,9 +15,14 @@
 
 ```bash
 JUDGE_SECURITY_REAL_ISOLATE=1 go test -race ./ci/security -run TestRealIsolateSymlinkRecovery -v
+JUDGE_SECURITY_REAL_ISOLATE=1 go test -race ./internal/checker -run TestRealIsolateTestlibPrivateFiles -v
 ```
 
 该测试使用临时文件与 box 960–975；它和 Worker 使用相同的跨进程箱号锁。普通 CI 会明确跳过这一项。
+
+Checker 回归使用本地临时 C++/testlib 程序和 `0600` 文件，复现生产服务
+`UMask=0077` 下的文件交接；真实 isolate 验证 AC/WA、单独的提交答案文件、
+空输入/答案，以及 Checker 无法改写测试文件。不连接业务队列或数据库。
 
 `ci/deploy/run.sh` 验证部署检查脚本、服务启动依赖和 MinIO 身份检查工具；只使用本地临时 Redis 与 HTTP 模拟服务，不执行管理员安装。Redis 权限模板的实际交付回归位于 `ci/security/redis_acl_test.go`。详细部署步骤见 [`deploy/README.zh-CN.md`](../deploy/README.zh-CN.md)。
 
@@ -22,6 +32,12 @@ JUDGE_SECURITY_REAL_ISOLATE=1 go test -race ./ci/security -run TestRealIsolateSy
 sudo python3 /home/cyril/HsOJ/judger/ci/deploy/verify_installed.py
 ```
 
-脚本以专用账户运行 `/opt/hsoj-judge/current` 中的真实 Worker，使用生产语言定义、testlib 和相同的 Redis ACL 模板。它启动仅监听私有 UNIX socket 的临时 Redis，以及提供虚构 UUID 文件的本机 HTTP 服务，使用 box 980 起的箱号；不读取业务任务、不改业务 Redis、MinIO 或数据库。当前验证覆盖 C/C++/Python 正常程序、错误答案、编译错误、超时、输出超限、编译缓存复用，以及结果发布和任务确认，共 8 个样例。
+脚本以专用账户运行 `/opt/hsoj-judge/current` 中的真实 Worker，使用生产语言定义、testlib 和相同的 Redis ACL 模板。它启动仅监听私有 UNIX socket 的临时 Redis，以及提供虚构 UUID 文件的本机 HTTP 服务，使用 box 980 起的箱号；不读取业务任务、不改业务 Redis、MinIO 或数据库。当前验证覆盖 C/C++/Python 正常程序、错误答案、编译错误、超时、输出超限、编译缓存复用，以及结果发布和任务确认，共 13 个样例，包含 `UMask=0077` 下的 testlib AC/WA、文件 IO、提交答案和空输入/答案。
 
 工作目录计入专用文件系统容量；退出前先停止测试进程，再回收临时文件。结果及进程日志保留在 root 私有维护目录的 `verification-*` 中。该脚本属于当前主机的部署验证，不在普通 CI 中自动运行。
+
+实时评测回归验证跨 Subtask、跨提交的全局测试点池、单核模式、指定 CPU 独占与归还、编译共享执行槽、交互沙箱成对预留、取消后等待清理、异常后容量归还、完整逐点通知，以及任务所有权转移后的进度发布限制。部署回归验证配置保留和版本安装失败回退。均使用本地隔离 fixture。
+
+结果回归还验证超过 17MB 的完整结果通过 Redis 发布和往返解析、100 个测试点输出不受总预算截断、交互和通信阶段完整记录，以及取消仍能终止任务。
+
+提交答案回归验证跨测试点、跨 Subtask 的独立文件映射，普通比较、token 比较与 testlib SPJ 共用处理路径，SPJ 可读取输入及标准答案，以及缺少文件、文件类型错误和传统任务混入答案文件引用时的协议校验。

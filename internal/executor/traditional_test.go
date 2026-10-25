@@ -132,22 +132,24 @@ func TestTraditionalTestlibChecker(t *testing.T) {
 	}
 }
 
-func TestTraditionalTruncatesOutputArtifact(t *testing.T) {
-	payload := strings.Repeat("x", int(judge.MaxArtifactBytes)+4096) + "\n"
+func TestTraditionalPreservesCompleteOutputArtifacts(t *testing.T) {
+	payload := strings.Repeat("x", 700_000) + "\n"
 	b := newJobBuilder(judge.ProblemTraditional, "python")
 	b.source([]byte("import sys\nsys.stdout.write(sys.stdin.read())\n"))
 	b.testCase("case-1", payload, payload)
+	b.testCase("case-2", payload, payload)
 	b.job.Config.Checker = &judge.CheckerConfig{Kind: judge.CheckerToken}
 	got := runRequest(t, b.job2(), b.store)
 	if got.Verdict != judge.VerdictAccepted {
 		t.Fatalf("verdict=%v cases=%+v", got.Verdict, got.CaseResults)
 	}
-	caseResult := got.CaseResults[0]
-	if len(caseResult.Output) != int(judge.MaxArtifactBytes) {
-		t.Fatalf("output artifact length: %d", len(caseResult.Output))
+	for _, c := range got.CaseResults {
+		if c.Output != payload || c.OutputTruncated || strings.Contains(c.Message, "truncated") {
+			t.Fatalf("complete output lost: length=%d truncated=%v message=%q", len(c.Output), c.OutputTruncated, c.Message)
+		}
 	}
-	if !strings.Contains(caseResult.Message, "output truncated") {
-		t.Fatalf("truncation note missing: %q", caseResult.Message)
+	if err := got.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }
 

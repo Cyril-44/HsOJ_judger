@@ -3,7 +3,6 @@ package executor
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -51,7 +50,7 @@ func (InteractiveExecutor) Execute(ctx context.Context, request Request) judge.J
 	}
 	defer interactorBuild.Cleanup()
 
-	results := runGroupedCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
+	results := runCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
 		return runInteractiveCase(ctx, request, index, func(dir string) (string, []string, error) {
 			return stageProgramIn(userBuild, dir)
 		}, interactorBuild.Executable)
@@ -68,9 +67,7 @@ func trustedCompileTerminal(job judge.Job, start time.Time) judge.JobResult {
 }
 
 func interactorCompileTerminal(job judge.Job, message string, start time.Time) judge.JobResult {
-	if len(message) > 512 {
-		message = message[:512]
-	}
+	message, _ = wireText(message, 512)
 	return terminalResult(job, judge.VerdictSystemError,
 		allCases(job, judge.VerdictSystemError, "interactor compilation failed: "+message), start, time.Now())
 }
@@ -85,7 +82,7 @@ func languageDefinition(request Request, language string) (compiler.Language, bo
 }
 
 // runInteractiveCase runs the testlib interactor against the user program:
-// argv = [input, answer]; the interactor's stdout feeds the user's stdin and
+// argv = [input, interactor-output, answer]; the interactor's stdout feeds the user's stdin and
 // the user's stdout feeds the interactor's stdin.
 func runInteractiveCase(ctx context.Context, request Request, index int, stage programFactory, interactorPath string) judge.CaseResult {
 	job := request.Job
@@ -122,35 +119,28 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 		base.Message = "prepare submission failed"
 		return base
 	}
-	interactorProgram, interactorArgs, err := stageBinaryIn(interactorPath, interactorDir, input, answer)
+	interactorOutput := filepath.Join(caseDir, "interactor-output")
+	if err := os.WriteFile(interactorOutput, nil, 0600); err != nil {
+		base.Message = "prepare interactor output failed"
+		return base
+	}
+	interactorProgram, interactorArgs, err := stageBinaryIn(interactorPath, interactorDir, input, interactorOutput, answer)
 	if err != nil {
 		base.Message = "prepare interactor failed"
 		return base
 	}
 
-	userStdout := filepath.Join(caseDir, "user.stdout")
 	userStderr := filepath.Join(caseDir, "user.stderr")
 	interactorStderr := filepath.Join(caseDir, "interactor.stderr")
-	feedPath := filepath.Join(caseDir, "feed")
-	userStdoutFile, err := os.OpenFile(userStdout, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		base.Message = "prepare output capture failed"
-		return base
-	}
-	defer userStdoutFile.Close()
-	feedFile, err := os.OpenFile(feedPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		base.Message = "prepare feed capture failed"
-		return base
-	}
-	defer feedFile.Close()
-
 	userToJudge, judgeToUser, closePipes, err := makePipePair()
 	if err != nil {
 		base.Message = "create interactive pipes failed"
 		return base
 	}
 	defer closePipes()
+
+	outputCapture := newStreamCapture(userToJudge.writer, recordsInteraction(test))
+	feedCapture := newStreamCapture(judgeToUser.writer, recordsInteraction(test))
 
 	lease, err := leaseCPU(ctx, request)
 	if err != nil {
@@ -166,7 +156,7 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 	specs := []sandbox.ProcessSpec{
 		{
 			Name: "user", Stdin: judgeToUser.reader,
-			Stdout: &startWriter{writer: &teeWriter{pipe: userToJudge.writer, capture: userStdoutFile}},
+			Stdout: outputCapture.writer(),
 			Command: sandbox.Command{
 				Program: userProgram, Args: userArgs, Dir: userDir, Limits: limits,
 				StderrPath: userStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
@@ -175,7 +165,7 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 		},
 		{
 			Name: "interactor", Stdin: userToJudge.reader,
-			Stdout: &teeWriter{pipe: judgeToUser.writer, capture: feedFile},
+			Stdout: feedCapture.writer(),
 			Command: sandbox.Command{
 				Program: interactorProgram, Args: interactorArgs, Dir: interactorDir,
 				Limits:     interactorLimits(job, test),
@@ -192,23 +182,15 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 	processResults := request.GroupRunner.RunGroup(caseCtx, specs)
 	closePipes()
 	userResult, judgeResult := processResult(processResults, "user"), processResult(processResults, "interactor")
-	base.TimeMS = maxDuration(userResult.Elapsed, judgeResult.Elapsed).Milliseconds()
-	base.MemoryKB = maxI64(userResult.MaxMemoryKB, judgeResult.MaxMemoryKB)
-	base.OutputBytes = fileSize(userStdout)
+	base.TimeMS = userResult.CPUTime.Milliseconds()
+	base.MemoryKB = userResult.MaxMemoryKB
+	base.WallTimeMS = maxDuration(userResult.Elapsed, judgeResult.Elapsed).Milliseconds()
+	base.OutputBytes = outputCapture.bytes
 	base.ExitCode = normalizeExitCode(userResult.ExitCode)
 	base.Stderr = boundedFileMessage(userStderr, 4096)
-	var outputTruncated, feedTruncated bool
-	base.Output, outputTruncated = artifactText(userStdout, judge.MaxArtifactBytes)
-	base.Feed, feedTruncated = artifactText(feedPath, judge.MaxArtifactBytes)
-	finish := func() judge.CaseResult {
-		if outputTruncated {
-			base.Message = noteArtifactTruncation(base.Message, "output")
-		}
-		if feedTruncated {
-			base.Message = noteArtifactTruncation(base.Message, "feed")
-		}
-		return base
-	}
+	base.Output, base.OutputTruncated = outputCapture.text()
+	base.Feed, base.FeedTruncated = feedCapture.text()
+	finish := func() judge.CaseResult { return base }
 
 	// A non-zero submission status is a contestant runtime verdict; otherwise
 	// the trusted interactor decides acceptance with testlib exit codes.
@@ -224,8 +206,9 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 		base.Verdict, base.Message = judge.VerdictSystemError, "interactor time limit exceeded"
 	case judgeResult.ExitCode == checker.ExitOk:
 		base.Verdict, base.Score = judge.VerdictAccepted, 100
+		base.CheckerMessage = boundedFileMessage(interactorStderr, 4096)
 	case checker.IsWrongAnswerExit(judgeResult.ExitCode):
-		base.Verdict, base.Message = judge.VerdictWrongAnswer, boundedFileMessage(interactorStderr, 4096)
+		base.Verdict = judge.VerdictWrongAnswer
 		base.CheckerMessage = boundedFileMessage(interactorStderr, 4096)
 	default:
 		// quitp/_pc finishes carry a points line in the interactor output.
@@ -240,6 +223,7 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 			}
 			base.Verdict = judge.VerdictAccepted
 			base.Score = clampPercent(ratio * 100)
+			base.CheckerMessage = boundedFileMessage(interactorStderr, 4096)
 			return finish()
 		}
 		base.Verdict = judge.VerdictSystemError
@@ -301,23 +285,6 @@ func stageBinaryIn(binary, dir string, fileArgs ...string) (string, []string, er
 type pipeEnd struct {
 	reader *os.File
 	writer *os.File
-}
-
-type startWriter struct {
-	writer io.Writer
-}
-
-func (w *startWriter) Write(p []byte) (int, error) {
-	return w.writer.Write(p)
-}
-
-// Close lets the group runner propagate end-of-stream: when the wrapped pipe
-// closes, the peer reading it sees EOF instead of blocking forever.
-func (w *startWriter) Close() error {
-	if closer, ok := w.writer.(io.Closer); ok {
-		return closer.Close()
-	}
-	return nil
 }
 
 func makePipePair() (*pipeEnd, *pipeEnd, func(), error) {

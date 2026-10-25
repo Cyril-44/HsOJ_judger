@@ -14,29 +14,11 @@ type OutputOnlyExecutor struct{}
 
 func (OutputOnlyExecutor) Kind() string { return judge.ProblemOutputOnly }
 
-// Execute grades output-only submissions: the submitted source file is itself
-// the answer text and is compared against each case's answer file.
+// Execute selects each test's submitted file and uses the shared checker.
 func (OutputOnlyExecutor) Execute(ctx context.Context, request Request) judge.JobResult {
 	start := time.Now()
 	job := request.Job
 	results := make([]judge.CaseResult, len(job.Tests))
-	spec := sourceByRole(job, judge.RoleMain)
-	if spec == nil {
-		for i := range results {
-			results[i] = caseResult(job, i, job.Tests[i], judge.VerdictSystemError, 0)
-			results[i].Message = "submission source is missing"
-		}
-		return terminalResult(job, judge.VerdictSystemError, results, start, time.Now())
-	}
-	submissionPath, err := request.Files.Path(ctx, spec.FileID, judge.FileSource, "answer-submission.txt")
-	if err != nil {
-		for i := range results {
-			results[i] = caseResult(job, i, job.Tests[i], judge.VerdictSystemError, 0)
-			results[i].Message = fetchFailure(err)
-		}
-		return terminalResult(job, judge.VerdictSystemError, results, start, time.Now())
-	}
-
 	plan, err := prepareChecker(ctx, request)
 	if err != nil {
 		for i := range results {
@@ -49,7 +31,13 @@ func (OutputOnlyExecutor) Execute(ctx context.Context, request Request) judge.Jo
 		defer plan.build.Cleanup()
 	}
 
-	results = runGroupedCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
+	results = runCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
+		submissionPath, err := request.Files.Path(ctx, job.Tests[index].Submission, judge.FileSource, "answer-submission.txt")
+		if err != nil {
+			result := caseResult(job, index, job.Tests[index], judge.VerdictSystemError, 0)
+			result.Message = fetchFailure(err)
+			return result
+		}
 		return gradeOutputOnlyCase(ctx, request, plan, index, submissionPath)
 	})
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
@@ -65,13 +53,28 @@ func gradeOutputOnlyCase(ctx context.Context, request Request, plan *checkerPlan
 		return result
 	}
 	defer os.RemoveAll(caseDir)
+	input := filepath.Join(caseDir, "input")
+	if err := stageCaseFile(ctx, request, test.Input, judge.FileInput, input, "input"); err != nil {
+		return fetchCaseFailure(result, err)
+	}
 	answer := filepath.Join(caseDir, "answer")
 	if err := stageCaseFile(ctx, request, test.Answer, judge.FileAnswer, answer, "answer"); err != nil {
 		return fetchCaseFailure(result, err)
 	}
+	cpu, hasCPU := 0, false
+	if plan.executable != "" {
+		lease, err := leaseCPU(ctx, request)
+		if err != nil {
+			result.Message = "cpu allocation failed"
+			return result
+		}
+		defer lease.Release()
+		cpu, hasCPU = lease.CPU, true
+	}
 	answerBytes := fileSize(submissionPath)
 	outcome := (checker.Evaluator{Config: plan.config, Runner: request.Runner}).Check(ctx, checker.FileRequest{
-		AnswerPath: answer, ActualPath: submissionPath, WorkDir: caseDir, PrivateDir: caseDir,
+		InputPath: input, AnswerPath: answer, ActualPath: submissionPath, WorkDir: caseDir, PrivateDir: caseDir,
+		CPU: cpu, HasCPU: hasCPU,
 		ExecutablePath: plan.executable, Limits: caseLimits(job, test),
 	})
 	if outcome.Fatal {
@@ -85,10 +88,6 @@ func gradeOutputOnlyCase(ctx context.Context, request Request, plan *checkerPlan
 	}
 	result.CheckerMessage = outcome.Message
 	result.OutputBytes = answerBytes
-	outputText, answerTruncated := artifactText(submissionPath, judge.MaxArtifactBytes)
-	result.Output = outputText
-	if answerTruncated {
-		result.Message = noteArtifactTruncation(result.Message, "output")
-	}
+	result.Output = artifactText(submissionPath)
 	return result
 }

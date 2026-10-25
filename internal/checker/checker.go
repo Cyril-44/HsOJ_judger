@@ -121,6 +121,8 @@ func kindOrDefault(kind string) string {
 }
 
 type FileRequest struct {
+	CPU        int
+	HasCPU     bool
 	InputPath  string
 	AnswerPath string
 	ActualPath string
@@ -176,7 +178,7 @@ func defaultFiles(ctx context.Context, request FileRequest) Outcome {
 }
 
 // testlib runs the compiled checker with the testlib argument convention:
-// argv = [input, answer, output]; exit 0 accepts (stdout may carry "points"),
+// argv = [input, output, answer]; exit 0 accepts (stdout may carry "points"),
 // exit 1/2 reject, anything else is a checker failure.
 func (e Evaluator) testlib(ctx context.Context, request FileRequest) Outcome {
 	if e.Runner == nil || request.ExecutablePath == "" {
@@ -190,11 +192,26 @@ func (e Evaluator) testlib(ctx context.Context, request FileRequest) Outcome {
 	if err := os.Chmod(dir, 0777); err != nil {
 		return Outcome{Message: "prepare checker workspace failed", Fatal: true}
 	}
+	// Captured stdout and file-IO output are private to the worker (umask
+	// 0077). The checker uses a separate sandbox UID, so explicitly grant
+	// read access to its three regular files before mounting them read-only.
+	// Their private host ancestors remain inaccessible to other host users.
+	for _, path := range []string{request.InputPath, request.ActualPath, request.AnswerPath} {
+		file, err := safefile.Open(path)
+		if err != nil {
+			return Outcome{Message: "prepare checker files failed", Fatal: true}
+		}
+		err = file.Chmod(0644)
+		closeErr := file.Close()
+		if err != nil || closeErr != nil {
+			return Outcome{Message: "prepare checker files failed", Fatal: true}
+		}
+	}
 	stdout := filepath.Join(dir, "checker.stdout")
 	stderr := filepath.Join(dir, "checker.stderr")
 	// The checker binary lives in its compile workspace; both it and the case
 	// files must be visible inside the sandbox.
-	mounts := []sandbox.Mount{{Host: request.PrivateDir, Container: request.PrivateDir}}
+	mounts := []sandbox.Mount{{Host: request.PrivateDir, Container: request.PrivateDir, ReadOnly: true}}
 	if executableDir := filepath.Dir(request.ExecutablePath); executableDir != request.PrivateDir {
 		mounts = append(mounts, sandbox.Mount{Host: executableDir, Container: executableDir, ReadOnly: true})
 	}
@@ -203,6 +220,7 @@ func (e Evaluator) testlib(ctx context.Context, request FileRequest) Outcome {
 	}
 	result := e.Runner.Run(ctx, sandbox.Command{
 		Program: request.ExecutablePath,
+		CPU:     request.CPU, HasCPU: request.HasCPU,
 		// testlib checkers receive [input, output, answer]: inf, ouf, ans.
 		Args: []string{request.InputPath, request.ActualPath, request.AnswerPath},
 		Dir:  dir,

@@ -1,6 +1,6 @@
 module hsoj.local/minio-account
 
-go 1.26.9
+go 1.26.10
 
 require (
 	github.com/minio/madmin-go/v4 v4.10.5

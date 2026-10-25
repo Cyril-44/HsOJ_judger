@@ -96,3 +96,25 @@ func TestLoadEnvRejectsPublicOrSymlinkedSecrets(t *testing.T) {
 		t.Fatal("symlinked dotenv accepted")
 	}
 }
+
+func TestExplicitCPUSelectionAndParallelism(t *testing.T) {
+	for _, raw := range []string{"x", "1,,2", "-1", "4-2", "1024", "1-1024", "1-2-3"} {
+		if _, err := parseCPUs(raw); err == nil {
+			t.Errorf("invalid CPU list accepted: %q", raw)
+		}
+	}
+	cpus, err := parseCPUs("2,4-6,5")
+	if err != nil || len(cpus) != 4 || cpus[0] != 2 || cpus[1] != 4 || cpus[3] != 6 {
+		t.Fatalf("CPU ranges: %v %v", cpus, err)
+	}
+	for _, raw := range []string{"0", "-1", "5", "bad", ""} {
+		if _, err := parseParallelism(raw, len(cpus)); err == nil {
+			t.Errorf("invalid parallelism accepted: %q", raw)
+		}
+	}
+	for _, raw := range []string{"1", "4"} {
+		if _, err := parseParallelism(raw, len(cpus)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

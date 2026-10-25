@@ -16,6 +16,7 @@ import (
 )
 
 type JudgeService struct {
+	Pool           *scheduler.Pool
 	Executors      *executor.Registry
 	Compiler       compiler.FileService
 	Objects        object.Registry
@@ -24,20 +25,14 @@ type JudgeService struct {
 	Allocator      *scheduler.CPUAllocator
 	WorkRoot       string
 	MaxConcurrent  int
+	Progress       func(judge.JobProgress)
 	TestlibDir     string
 	TestlibSHA     string
 	MaxFileBytes   int64
 	MaxMemoryBytes int64
-	MaxJobWall     time.Duration
 }
 
 func (s JudgeService) Judge(ctx context.Context, job judge.Job) (result judge.JobResult) {
-	wall := s.MaxJobWall
-	if wall <= 0 {
-		wall = 30 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(ctx, wall)
-	defer cancel()
 	start := time.Now()
 	result = judge.JobResult{
 		JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, SubmissionID: job.SubmissionID,
@@ -97,6 +92,15 @@ func (s JudgeService) Judge(ctx context.Context, job judge.Job) (result judge.Jo
 	if s.Allocator != nil && s.Allocator.Total() > 0 && maxConcurrent > s.Allocator.Total() {
 		maxConcurrent = s.Allocator.Total()
 	}
+	if capacity, ok := s.Runner.(interface{ MaxParallelCases(int) int }); ok {
+		participants := 1
+		if job.ProblemType == judge.ProblemInteractive || job.ProblemType == judge.ProblemCommunication {
+			participants = 2
+		}
+		if limit := capacity.MaxParallelCases(participants); limit > 0 && maxConcurrent > limit {
+			maxConcurrent = limit
+		}
+	}
 	workRoot, err := s.workRoot()
 	if err != nil {
 		result.CaseResults = emptyCases(job, "create job workspace failed")
@@ -113,10 +117,18 @@ func (s JudgeService) Judge(ctx context.Context, job judge.Job) (result judge.Jo
 	}
 	defer os.RemoveAll(jobRoot)
 	store := executor.NewFileStore(job, s.Objects, jobRoot)
+	if s.Progress != nil {
+		s.Progress(judge.JobProgress{JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, Phase: judge.ProgressCompiling})
+	}
+	compilerService := s.Compiler
+	if s.Pool != nil && compilerService.Runner != nil {
+		compilerService.Runner = scheduledCompiler{runner: compilerService.Runner, pool: s.Pool, allocator: s.Allocator}
+	}
 	execResult := item.Execute(ctx, executor.Request{
-		Context: ctx, Job: job, WorkRoot: jobRoot, Loader: s.Objects, Files: store, Compiler: s.Compiler,
+		Context: ctx, Job: job, WorkRoot: jobRoot, Loader: s.Objects, Files: store, Compiler: compilerService,
 		Runner: s.Runner, GroupRunner: s.GroupRunner, Allocator: s.Allocator,
-		MaxConcurrent: maxConcurrent, TestlibDir: s.TestlibDir, TestlibSHA: s.TestlibSHA,
+		Pool: s.Pool, MaxConcurrent: maxConcurrent, TestlibDir: s.TestlibDir, TestlibSHA: s.TestlibSHA,
+		Progress: s.Progress,
 	})
 	if execResult.StartedAt.IsZero() {
 		execResult.StartedAt = start

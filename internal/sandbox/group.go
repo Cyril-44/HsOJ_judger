@@ -74,18 +74,31 @@ func (r FIFOGroupRunner) RunGroup(ctx context.Context, processes []ProcessSpec) 
 		}
 		bridges[i] = bridge
 	}
-	groupCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	procCtxs := make([]context.Context, len(processes))
-	procCancels := make([]context.CancelFunc, len(processes))
-	for i := range processes {
-		procCtxs[i], procCancels[i] = context.WithTimeout(groupCtx, groupWallLimit(processes[i].Command.Limits))
-	}
 	defer func() {
-		for _, procCancel := range procCancels {
-			procCancel()
+		for _, bridge := range bridges {
+			bridge.close()
 		}
 	}()
+	groupCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make([]chan struct{}, len(processes))
+	indices := map[string]int{}
+	for i, spec := range processes {
+		if _, exists := indices[spec.Name]; exists {
+			return errorResults(processes, "duplicate process name")
+		}
+		indices[spec.Name] = i
+		done[i] = make(chan struct{})
+	}
+	for i, spec := range processes {
+		if spec.StartAfter == "" {
+			continue
+		}
+		previous, ok := indices[spec.StartAfter]
+		if !ok || previous >= i {
+			return errorResults(processes, "invalid process dependency")
+		}
+	}
 
 	for i, spec := range processes {
 		bridge := bridges[i]
@@ -115,13 +128,36 @@ func (r FIFOGroupRunner) RunGroup(ctx context.Context, processes []ProcessSpec) 
 		runnerGroup.Add(1)
 		go func() {
 			defer runnerGroup.Done()
+			if spec.OnExit != nil {
+				defer spec.OnExit()
+			}
+			defer close(done[i])
+			defer bridges[i].outputWriter.Close()
+			defer bridges[i].inputReader.Close()
+			if spec.StartAfter != "" {
+				previous := indices[spec.StartAfter]
+				select {
+				case <-done[previous]:
+				case <-groupCtx.Done():
+					results[i] = ProcessResult{Name: spec.Name, Result: Result{SandboxError: true, Err: groupCtx.Err()}}
+					return
+				}
+				prior := results[previous].Result
+				if prior.ExitCode != 0 || prior.TimedOut || prior.SandboxError || prior.MemoryLimit || prior.OutputLimit {
+					results[i] = ProcessResult{Name: spec.Name, Result: Result{SandboxError: true, Err: errors.New("previous participant failed")}}
+					cancel()
+					return
+				}
+			}
+			processCtx, processCancel := context.WithTimeout(groupCtx, groupWallLimit(spec.Command.Limits))
+			defer processCancel()
 			command := spec.Command
 			command.StdinFile = bridges[i].inputReader
 			command.StdoutFile = bridges[i].outputWriter
 			command.StdinPath, command.StdoutPath = "", ""
 			// processCtx carries this participant's own wall deadline; the
 			// sandbox runner must honor it even when its internal IO stalls.
-			results[i] = ProcessResult{Name: spec.Name, Result: r.Runner.Run(procCtxs[i], command)}
+			results[i] = ProcessResult{Name: spec.Name, Result: r.Runner.Run(processCtx, command)}
 			_ = bridges[i].outputWriter.Close()
 			_ = bridges[i].inputReader.Close()
 		}()

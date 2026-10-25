@@ -36,3 +36,10 @@ func TestFailedInitializationReturnsEveryBoxExactlyOnceAndHonorsCancellation(t *
 		seen[box] = true
 	}
 }
+
+func TestParallelCapacityKeepsRoomForEveryInteractiveParticipant(t *testing.T) {
+	runner := NewIsolateRunner("unused-fixture", 900)
+	if runner.MaxParallelCases(1) != 16 || runner.MaxParallelCases(2) != 8 || runner.MaxParallelCases(0) != 0 {
+		t.Fatal("parallel cases can exhaust the process-pair box budget")
+	}
+}

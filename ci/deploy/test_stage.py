@@ -20,6 +20,18 @@ def module(name, filename):
 
 stage = module("stage_bundle", "stage-bundle.py")
 admin = module("load_minio_admin", "load-minio-admin.py")
+prepare = module("prepare_bundle", "prepare.py")
+
+
+class ParallelConfiguration(unittest.TestCase):
+    def test_preserves_explicit_parallelism_and_cpu_ranges(self):
+        self.assertEqual(prepare.parallelism({"JUDGE_CPUS": "2,4-6", "JUDGE_MAX_CONCURRENT_CASES": "4"}), "4")
+        self.assertEqual(prepare.parallelism({"JUDGE_CPUS": "2,4-6"}), "1")
+
+    def test_rejects_invalid_or_overcommitted_cpu_settings(self):
+        for cpus, count in [("", "1"), ("1,,2", "1"), ("2-1", "1"), ("1024", "1"), ("1,1", "2"), ("1,2", "3"), ("1", "0")]:
+            with self.subTest(cpus=cpus, count=count), self.assertRaises(ValueError):
+                prepare.parallelism({"JUDGE_CPUS": cpus, "JUDGE_MAX_CONCURRENT_CASES": count})
 
 
 class StageResume(unittest.TestCase):

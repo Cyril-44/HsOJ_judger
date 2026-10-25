@@ -50,11 +50,25 @@ func allCases(job judge.Job, verdict judge.Verdict, message string) []judge.Case
 }
 
 func terminalResult(job judge.Job, verdict judge.Verdict, cases []judge.CaseResult, started, finished time.Time) judge.JobResult {
+	for i := range cases {
+		if cases[i].Verdict == judge.VerdictCompileError || cases[i].Verdict == judge.VerdictSystemError {
+			cases[i].CheckerMessage = ""
+		}
+	}
 	total, peak := totals(cases)
+	message := ""
+	if verdict == judge.VerdictCompileError || verdict == judge.VerdictSystemError {
+		for _, item := range cases {
+			if item.Verdict == verdict && item.Message != "" {
+				message = item.Message
+				break
+			}
+		}
+	}
 	return judge.JobResult{
 		JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, SubmissionID: job.SubmissionID,
 		ProblemID: job.ProblemID, Verdict: verdict, Score: jobScore(job, cases), CaseCount: len(cases),
-		CaseResults: cases, TotalTimeMS: total, PeakMemoryKB: peak, StartedAt: started, FinishedAt: finished,
+		Message: message, CaseResults: cases, TotalTimeMS: total, PeakMemoryKB: peak, StartedAt: started, FinishedAt: finished,
 	}
 }
 
@@ -70,23 +84,24 @@ func totals(cases []judge.CaseResult) (int64, int64) {
 }
 
 // jobScore reports the worker-side percentage total. The API recomputes the
-// authoritative points from its pinned snapshot; this mirrors it for uniform
-// problems: a sum group earns the mean of its case percentages, a min group
-// the weakest case percentage, weighted by case count.
+// authoritative points and dependency gating from its pinned snapshot. Here a
+// sum group earns the mean of its case percentages, a min group the weakest
+// percentage, weighted by case count; dependencies never alter raw case scores.
 func jobScore(job judge.Job, cases []judge.CaseResult) int {
 	if len(cases) == 0 || len(job.Tests) == 0 {
 		return 0
 	}
 	var earned, total float64
 	for _, group := range planGroups(job.Tests) {
-		var sum, worst float64
+		var sum float64
+		worst := 100.0
 		for _, i := range group.indices {
 			percent := float64(cases[i].Score)
 			if cases[i].Verdict != judge.VerdictAccepted {
 				percent = 0
 			}
 			sum += percent
-			if worst == 0 || percent < worst {
+			if percent < worst {
 				worst = percent
 			}
 		}
@@ -183,109 +198,37 @@ func boundedFileMessage(path string, limit int64) string {
 	if int64(n) > limit {
 		n = int(limit)
 	}
-	return sanitizeMessage(string(data[:n]))
+	text, _ := wireText(sanitizeMessage(string(data[:n])), int(limit))
+	return text
 }
 
-// artifactText reads up to limit bytes of raw text from path. Unlike
-// boundedFileMessage it never sanitizes: contestant output must reach the API
-// verbatim. It reports whether the source exceeded the limit.
-func artifactText(path string, limit int64) (string, bool) {
-	if limit <= 0 {
-		limit = judge.MaxArtifactBytes
-	}
+// artifactText reads the complete execution artifact. Output resource limits are
+// enforced by the sandbox, independently of transport and UI preview sizes.
+func artifactText(path string) string {
 	f, err := safefile.Open(path)
 	if err != nil {
-		return "", false
+		return ""
 	}
 	defer f.Close()
-	data := make([]byte, limit+1)
-	n, _ := io.ReadFull(f, data)
-	if int64(n) > limit {
-		return trimPartialRune(string(data[:limit])), true
-	}
-	return string(data[:n]), false
+	data, _ := io.ReadAll(f)
+	return strings.ToValidUTF8(string(data), "\uFFFD")
 }
 
-func trimPartialRune(value string) string {
-	for i := 0; i < utf8.UTFMax-1 && len(value) > 0; i++ {
-		if utf8.ValidString(value) {
-			break
-		}
-		value = value[:len(value)-1]
+// wireText ensures JSON encoding cannot expand invalid UTF-8 beyond the
+// byte budget. Runtime transfer files/pipes remain byte-for-byte unchanged.
+func wireText(value string, limit int) (string, bool) {
+	value = strings.ToValidUTF8(value, "\uFFFD")
+	if len(value) <= limit {
+		return value, false
 	}
-	return value
+	end := limit
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end], true
 }
-
-// combinedArtifact concatenates per-participant stdout captures in role order
-// into a single artifact within the shared budget.
-func combinedArtifact(paths []string) (string, bool) {
-	var builder strings.Builder
-	budget := int64(judge.MaxArtifactBytes)
-	truncated := false
-	for i, path := range paths {
-		if i > 0 && budget > 0 {
-			builder.WriteByte('\n')
-			budget--
-		}
-		if budget <= 0 {
-			truncated = true
-			break
-		}
-		text, fileTruncated := artifactText(path, budget)
-		builder.WriteString(text)
-		budget -= int64(len(text))
-		if fileTruncated {
-			truncated = true
-			break
-		}
-	}
-	return builder.String(), truncated
-}
-
-// noteArtifactTruncation flags a truncated artifact in the case message while
-// keeping the combined message within the 4096-byte protocol limit.
-func noteArtifactTruncation(message, artifact string) string {
-	note := artifact + " truncated"
-	if message == "" {
-		return note
-	}
-	if strings.Contains(message, note) {
-		return message
-	}
-	joined := message + "; " + note
-	if len(joined) > 4096 {
-		cut := 4096 - len("; "+note)
-		if cut < 0 || cut > len(message) {
-			return note
-		}
-		joined = message[:cut] + "; " + note
-	}
-	return joined
-}
+func trimPartialRune(value string) string { text, _ := wireText(value, len(value)); return text }
 
 func sanitizeMessage(value string) string {
 	return strings.TrimSpace(absolutePathPattern.ReplaceAllString(value, "[path]"))
-}
-
-// teeWriter fans a process stream out to a pipe and a capture file; it is how
-// case artifacts (output/feed) are recorded without breaking process wiring.
-type teeWriter struct {
-	pipe    *os.File
-	capture *os.File
-}
-
-func (w *teeWriter) Write(p []byte) (int, error) {
-	pipeN, pipeErr := w.pipe.Write(p)
-	captureN, captureErr := w.capture.Write(p)
-	if pipeErr != nil {
-		return pipeN, pipeErr
-	}
-	if captureErr != nil {
-		return captureN, captureErr
-	}
-	return len(p), nil
-}
-
-func (w *teeWriter) Close() error {
-	return w.pipe.Close()
 }

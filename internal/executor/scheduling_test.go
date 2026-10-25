@@ -6,10 +6,9 @@ import (
 	"github.com/cyril/HsOJ_judger/internal/judge"
 )
 
-// TestGroupScoringSemantics exercises protocol-v3 group semantics: sum groups
-// run every case and average their percentages, min groups skip the remaining
-// cases once one scores 0, and a failed dependency group skips its dependents.
-func TestGroupScoringSemantics(t *testing.T) {
+// Every case executes; dependency gating belongs to API scoring. The worker's
+// diagnostic percentage still respects a min group's zero, even after an AC.
+func TestAllSubtasksExecuteRegardlessOfScoringDependencies(t *testing.T) {
 	b := newJobBuilder(judge.ProblemTraditional, "python")
 	b.source([]byte("print(input(), end='')\n"))
 	b.job.Tests = nil
@@ -20,14 +19,14 @@ func TestGroupScoringSemantics(t *testing.T) {
 	fail := judge.TestCase{CaseID: "b", Group: 1, Scoring: judge.ScoringSum}
 	fail.Input = b.addFile(judge.FileInput, []byte("no\n"))
 	fail.Answer = b.addFile(judge.FileAnswer, []byte("yes"))
-	// Group 2 (min): the first case fails, the second must be skipped.
+	// Group 2 (min): a later AC must not overwrite the earlier zero score.
 	minFail := judge.TestCase{CaseID: "c", Group: 2, Scoring: judge.ScoringMin}
 	minFail.Input = b.addFile(judge.FileInput, []byte("no\n"))
 	minFail.Answer = b.addFile(judge.FileAnswer, []byte("yes"))
 	minSkip := judge.TestCase{CaseID: "d", Group: 2, Scoring: judge.ScoringMin}
 	minSkip.Input = b.addFile(judge.FileInput, []byte("ok\n"))
 	minSkip.Answer = b.addFile(judge.FileAnswer, []byte("ok"))
-	// Group 3 depends on group 2; with group 2 lost it skips entirely.
+	// Group 3 executes even though its dependency will prevent API scoring.
 	dep := judge.TestCase{CaseID: "e", Group: 3, Scoring: judge.ScoringSum, DependsOn: []int{2}}
 	dep.Input = b.addFile(judge.FileInput, []byte("ok\n"))
 	dep.Answer = b.addFile(judge.FileAnswer, []byte("ok"))
@@ -36,17 +35,17 @@ func TestGroupScoringSemantics(t *testing.T) {
 	if got.Verdict != judge.VerdictWrongAnswer {
 		t.Fatalf("verdict=%v", got.Verdict)
 	}
-	if got.Score != 20 {
-		t.Fatalf("group score: got %d want 20", got.Score)
+	if got.Score != 40 {
+		t.Fatalf("raw group score: got %d want 40", got.Score)
 	}
 	byCase := map[string]judge.CaseResult{}
 	for _, item := range got.CaseResults {
 		byCase[item.CaseID] = item
 	}
-	if byCase["d"].Verdict != judge.VerdictSkipped {
-		t.Fatalf("min group tail must be skipped: %+v", byCase["d"])
+	if byCase["d"].Verdict != judge.VerdictAccepted {
+		t.Fatalf("min group tail did not execute: %+v", byCase["d"])
 	}
-	if byCase["e"].Verdict != judge.VerdictSkipped {
-		t.Fatalf("dependent group must be skipped: %+v", byCase["e"])
+	if byCase["e"].Verdict != judge.VerdictAccepted {
+		t.Fatalf("dependent group did not execute: %+v", byCase["e"])
 	}
 }

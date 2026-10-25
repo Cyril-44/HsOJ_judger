@@ -15,6 +15,7 @@ import (
 )
 
 type Request struct {
+	Pool          *scheduler.Pool
 	Context       context.Context
 	Job           judge.Job
 	WorkRoot      string
@@ -25,10 +26,28 @@ type Request struct {
 	GroupRunner   sandbox.GroupRunner
 	Allocator     *scheduler.CPUAllocator
 	MaxConcurrent int
+	Progress      func(judge.JobProgress)
 	// TestlibDir points at the vendored testlib.h; TestlibSHA is its digest and
 	// participates in every testlib compile-cache key.
 	TestlibDir string
 	TestlibSHA string
+}
+
+func (r Request) report(phase string, index int, result *judge.CaseResult) {
+	if r.Progress == nil {
+		return
+	}
+	event := judge.JobProgress{JobID: r.Job.JobID, RunID: r.Job.RunID, Attempt: r.Job.Attempt, Phase: phase}
+	if index >= 0 {
+		event.Case = &judge.CaseProgress{CaseID: r.Job.Tests[index].CaseID, CaseNo: index + 1}
+		if result != nil {
+			event.Case.Verdict = string(result.Verdict)
+			event.Case.Score = float64(result.Score)
+			event.Case.TimeMS, event.Case.WallTimeMS, event.Case.MemoryKB = result.TimeMS, result.WallTimeMS, result.MemoryKB
+			event.Case.StageATimeMS, event.Case.StageBTimeMS = result.StageATimeMS, result.StageBTimeMS
+		}
+	}
+	r.Progress(event)
 }
 
 type Executor interface {
@@ -79,4 +98,3 @@ func (r *Registry) Kinds() []string {
 	}
 	return result
 }
-

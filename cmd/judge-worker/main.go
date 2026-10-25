@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -29,6 +30,7 @@ import (
 	"github.com/cyril/HsOJ_judger/internal/stream"
 	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/sys/unix"
 )
 
 func main() {
@@ -39,6 +41,27 @@ func main() {
 	}
 	if err := loadEnv(".env"); err != nil {
 		logger.Error("cannot load .env; check file permissions and syntax")
+		os.Exit(2)
+	}
+	cpuOption := flag.String("cpus", os.Getenv("JUDGE_CPUS"), "CPU IDs/ranges, for example 2,4-7 (overrides JUDGE_CPUS)")
+	parallelOption := flag.String("parallelism", envOr("JUDGE_MAX_CONCURRENT_CASES", "1"), "parallel testcases; 1 runs sequentially")
+	flag.Parse()
+	cpus, err := parseCPUs(*cpuOption)
+	if err != nil {
+		logger.Error("JUDGE_CPUS is invalid", "error", err)
+		os.Exit(2)
+	}
+	if len(cpus) == 0 {
+		logger.Error("JUDGE_CPUS is required; refusing to use an unbounded host CPU set")
+		os.Exit(2)
+	}
+	if err := validateCPUs(cpus); err != nil {
+		logger.Error("JUDGE_CPUS is invalid", "error", err)
+		os.Exit(2)
+	}
+	maxConcurrent, err := parseParallelism(*parallelOption, len(cpus))
+	if err != nil {
+		logger.Error("parallelism must be between 1 and the number of configured CPUs")
 		os.Exit(2)
 	}
 	redisURL := envOr("REDIS_URL", "")
@@ -71,15 +94,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	cpus := parseCPUs(os.Getenv("JUDGE_CPUS"))
-	if len(cpus) == 0 {
-		logger.Error("JUDGE_CPUS is required; refusing to use an unbounded host CPU set")
-		os.Exit(2)
-	}
-	if err := validateCPUs(cpus); err != nil {
-		logger.Error("JUDGE_CPUS is invalid", "error", err)
-		os.Exit(2)
-	}
 	runner, groupRunner, sandboxName, err := configureSandbox(logger)
 	if err != nil {
 		logger.Error("sandbox configuration failed", "error", err)
@@ -114,10 +128,6 @@ func main() {
 		CacheMaxBytes: int64(envInt("JUDGE_COMPILE_CACHE_MAX_BYTES", 256<<20)),
 		CacheMaxItems: envInt("JUDGE_COMPILE_CACHE_MAX_ITEMS", 4096),
 	}
-	maxConcurrent := envInt("JUDGE_MAX_CONCURRENT_CASES", 1)
-	if maxConcurrent > len(cpus) {
-		maxConcurrent = len(cpus)
-	}
 	minioLoader, err := configureStorage()
 	if err != nil {
 		logger.Error("object storage configuration failed", "error", err)
@@ -136,7 +146,6 @@ func main() {
 		TestlibDir: testlibDir, TestlibSHA: testlibSHA,
 		MaxFileBytes:   int64(envInt("JUDGE_MAX_FILE_BYTES", 1<<30)),
 		MaxMemoryBytes: int64(envInt("JUDGE_MAX_MEMORY_BYTES", 1<<30)),
-		MaxJobWall:     envDuration("JUDGE_MAX_JOB_WALL", 30*time.Minute),
 	}
 	consumerName := envOr("JUDGE_CONSUMER", hostname()+"-"+strconv.Itoa(os.Getpid()))
 	consumer := &stream.RedisConsumer{
@@ -155,7 +164,7 @@ func main() {
 		PublishRetries: envInt("JUDGE_PUBLISH_RETRIES", 3),
 		ReclaimEvery:   envDuration("JUDGE_RECLAIM_EVERY", 30*time.Second),
 	}
-	logger.Info("judge worker started", "cpus", len(cpus), "sandbox", sandboxName,
+	logger.Info("judge worker started", "cpus", cpus, "parallel_cases", maxConcurrent, "sandbox", sandboxName,
 		"consumer", consumerName, "schema_version", judge.SchemaVersion)
 	if err := worker.Run(ctx); err != nil {
 		logger.Error("judge worker stopped", "error", err)
@@ -354,25 +363,47 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 	return d
 }
 
-func parseCPUs(value string) []int {
+func parseCPUs(value string) ([]int, error) {
 	if strings.TrimSpace(value) == "" {
-		return nil
+		return nil, nil
 	}
 	var cpus []int
 	seen := map[int]bool{}
 	for _, item := range strings.Split(value, ",") {
-		n, err := strconv.Atoi(strings.TrimSpace(item))
-		if err != nil || n < 0 || seen[n] {
-			continue
+		bounds := strings.Split(strings.TrimSpace(item), "-")
+		if len(bounds) > 2 {
+			return nil, errors.New("invalid CPU range")
 		}
-		seen[n] = true
-		cpus = append(cpus, n)
+		first, err := strconv.Atoi(bounds[0])
+		if err != nil || first < 0 || first >= 1024 {
+			return nil, errors.New("CPU IDs must be between 0 and 1023")
+		}
+		last := first
+		if len(bounds) == 2 {
+			last, err = strconv.Atoi(bounds[1])
+			if err != nil || last < first || last >= 1024 {
+				return nil, errors.New("invalid CPU range")
+			}
+		}
+		for n := first; n <= last; n++ {
+			if !seen[n] {
+				seen[n] = true
+				cpus = append(cpus, n)
+			}
+		}
 	}
-	return cpus
+	return cpus, nil
 }
 
 func validateCPUs(cpus []int) error {
+	var allowed unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &allowed); err != nil {
+		return fmt.Errorf("read CPU affinity: %w", err)
+	}
 	for _, cpu := range cpus {
+		if cpu < 0 || cpu >= 1024 || !allowed.IsSet(cpu) {
+			return fmt.Errorf("CPU %d is outside this service's allowed CPU set", cpu)
+		}
 		path := filepath.Join("/sys/devices/system/cpu", fmt.Sprintf("cpu%d", cpu))
 		if _, err := os.Stat(path); err != nil {
 			return fmt.Errorf("CPU %d is unavailable", cpu)
@@ -476,4 +507,12 @@ func prepareTestlib() (string, string, error) {
 	}
 	sum := sha256.Sum256(data)
 	return dir, hex.EncodeToString(sum[:]), nil
+}
+
+func parseParallelism(raw string, cpuCount int) (int, error) {
+	count, err := strconv.Atoi(raw)
+	if err != nil || count < 1 || count > cpuCount {
+		return 0, errors.New("parallelism must be between 1 and the number of configured CPUs")
+	}
+	return count, nil
 }

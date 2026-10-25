@@ -41,11 +41,28 @@ def environment(values):
     return "".join(key + "=" + json.dumps(value, ensure_ascii=False) + "\n" for key, value in sorted(values.items()))
 
 
+def parallelism(values):
+    selected = set()
+    for token in values.get("JUDGE_CPUS", "").split(","):
+        match = re.fullmatch(r"(\d+)(?:-(\d+))?", token.strip())
+        if not match:
+            raise ValueError("explicit CPU IDs or ranges are required")
+        first, last = int(match[1]), int(match[2] or match[1])
+        if first > last or last > 1023:
+            raise ValueError("invalid CPU range")
+        selected.update(range(first, last + 1))
+    raw = values.get("JUDGE_MAX_CONCURRENT_CASES", "1")
+    if not re.fullmatch(r"[0-9]+", raw) or not 1 <= int(raw) <= len(selected):
+        raise ValueError("parallelism must be within the configured CPU count")
+    return str(int(raw))
+
+
 def prepare(output, project):
     import yaml
 
     api = yaml.safe_load((project.parent / "api/config.yaml").read_text())
     worker = dotenv(project / ".env")
+    concurrent = parallelism(worker)
     source_redis = worker["REDIS_URL"]
     target = urlsplit(source_redis)
     api_redis = str(api.get("redis_url", "redis://localhost:6379/0"))
@@ -102,7 +119,7 @@ def prepare(output, project):
                 "JUDGE_LANGUAGES": "/opt/hsoj-judge/current/configs/languages/languages.json",
                 "JUDGE_TESTLIB_DIR": "/opt/hsoj-judge/current/assets/testlib",
                 "JUDGE_SANDBOX": "isolate", "JUDGE_ISOLATE": "/usr/bin/isolate",
-                "JUDGE_ISOLATE_BOX_BASE": "900", "JUDGE_MAX_CONCURRENT_CASES": "1",
+                "JUDGE_ISOLATE_BOX_BASE": "900", "JUDGE_MAX_CONCURRENT_CASES": concurrent,
                 "JUDGE_COMPILE_CACHE_MAX_BYTES": str(256 << 20), "JUDGE_COMPILE_CACHE_MAX_ITEMS": "4096"})
     env.pop("JUDGE_ALLOW_INSECURE_SANDBOX", None)
     env.pop("JUDGE_CONSUMER", None)  # hostname + PID identifies each service instance.

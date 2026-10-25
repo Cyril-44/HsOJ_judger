@@ -52,7 +52,7 @@ func (TraditionalExecutor) Execute(ctx context.Context, request Request) judge.J
 		defer checkerPlan.build.Cleanup()
 	}
 
-	results := runGroupedCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
+	results := runCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
 		return runTraditionalCase(ctx, request, index, build, checkerPlan)
 	})
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
@@ -233,20 +233,14 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 			}
 		}
 	}
-	base.TimeMS = milliseconds(result.Elapsed)
+	base.TimeMS = milliseconds(result.CPUTime)
 	base.WallTimeMS = milliseconds(result.Elapsed)
 	base.MemoryKB = result.MaxMemoryKB
 	base.OutputBytes = fileSize(actual)
 	base.ExitCode = normalizeExitCode(result.ExitCode)
 	base.Stderr = boundedFileMessage(stderrPath, 4096)
-	var outputTruncated bool
-	base.Output, outputTruncated = artifactText(actual, judge.MaxArtifactBytes)
-	finish := func() judge.CaseResult {
-		if outputTruncated {
-			base.Message = noteArtifactTruncation(base.Message, "output")
-		}
-		return base
-	}
+	base.Output = artifactText(actual)
+	finish := func() judge.CaseResult { return base }
 	verdict, message := classifyExecution(result, stderrPath)
 	base.Verdict, base.Message = verdict, message
 	if verdict != judge.VerdictAccepted {
@@ -260,11 +254,11 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 
 	outcome := (checker.Evaluator{Config: plan.config, Runner: request.Runner}).Check(ctx, checker.FileRequest{
 		InputPath: input, AnswerPath: answer, ActualPath: actual, WorkDir: caseDir,
+		CPU: lease.CPU, HasCPU: true,
 		PrivateDir: privateDir, ExecutablePath: plan.executable, Limits: caseLimits(job, test),
 	})
 	if outcome.Fatal {
 		base.Verdict, base.Message = judge.VerdictSystemError, outcome.Message
-		base.CheckerMessage = outcome.Message
 		return finish()
 	}
 	if !outcome.Accepted {
@@ -383,12 +377,13 @@ func compileTerminal(job judge.Job, outcome compiler.FileResult, start time.Time
 		verdict = judge.VerdictSystemError
 	}
 	cases := allCases(job, verdict, "compilation failed")
-	if len(outcome.Message) <= 4096 {
-		cases[0].Message = outcome.Message
+	message, _ := wireText(outcome.Message, judge.MaxCheckerBytes)
+	if len(cases) > 0 && message != "" {
+		cases[0].Message, _ = wireText(message, 4096)
 	}
 	result := terminalResult(job, verdict, cases, start, time.Now())
 	if verdict == judge.VerdictCompileError {
-		result.CompileError = outcome.Message
+		result.CompileError = message
 	}
 	return result
 }

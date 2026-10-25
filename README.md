@@ -22,7 +22,7 @@ sudo systemctl restart hsoj-judge.service
 
 ## 快速开始
 
-运行环境：Linux（支持 openat2）、Go 1.26.9+、Redis、isolate，以及所需语言的编译器或解释器。
+运行环境：Linux（支持 openat2）、Go 1.26.10+、Redis、isolate，以及所需语言的编译器或解释器。
 
 在项目根目录执行：
 
@@ -41,11 +41,11 @@ go run ./cmd/judge-worker
 | 题型 | 说明 |
 | --- | --- |
 | `traditional` | 编译运行；checker 支持 `default`（忽略行末空白/文末换行）、`token`（忽略全部空白）、`testlib` |
-| `interactive` | 提交程序与 testlib interactor（`registerInteraction`，argv = input/answer 副本，stdio 双向管道）交互 |
-| `communication` | `dual_source`：main+partner 双程序，interactor 经角色前缀多路复用管道编排（`<role>\t<line>`，argv = input/answer）；`single_source`：harness.cpp 与用户源码链接为单一程序后按交互题运行 |
-| `output_only` | 提交源码即答案文本，与 answer 按比对策略判分，checker 同 traditional |
+| `interactive` | 提交程序与 testlib interactor（`registerInteraction`，argv = input/交互器输出/answer 副本，stdio 双向管道）交互 |
+| `communication` | `dual_source`：A/B 两份程序；`single_source`：源码与 harness 链接；`shared_source`：同一份完整代码编译一次。前两种由同一个 interactor 使用独立管道，A 退出后启动 B，耗时返回 A、B 及总和；single_source 只运行一次，按普通交互题处理 |
+| `output_only` | 每测试点通过 submission UUID 选择对应答案文件，sources 为空；与 answer 按比对策略判分，checker 同 traditional |
 
-通用装配（所有题型）：`config.headers[]` 头文件落盘（`#include "name"` 直达）、`config.wrap`（prepend/append 包裹源码）。testlib checker/interactor/harness 编译走共享缓存（键含 testlib.h 内容哈希）。传统题支持并发测试点与分组计分。
+通用装配（所有题型）：`config.headers[]` 头文件落盘（`#include "name"` 直达）、`config.wrap`（prepend/append 包裹源码）。testlib checker/interactor/harness 编译走共享缓存（键含 testlib.h 内容哈希）。所有题型以测试点为单位，跨 Subtask、跨提交共享线程池与指定 CPU；编译同样占用执行槽，分组计分和依赖由 API 汇总。配置及调度细节见 [实时评测与并行执行](docs/realtime-judging.md)。
 
 ## 接入与可靠性
 
@@ -53,7 +53,7 @@ go run ./cmd/judge-worker
 
 **文件传输（v3）**：所有文件以 uuid 文件表 + 对象存储指针交付——`storage = {kind:"minio", endpoint, bucket, use_ssl}`（非机密）+ `files[] = {id, kind, object_key, sha256, bytes}`；Worker 用自己的 S3 凭据（`JUDGE_S3_*` 环境变量，绝不进 job）经 GetObject 拉取并校验 sha256/bytes。所有 config/测试点引用均为 `file_id`，强校验存在性与 kind 匹配。 对象键严格等于文件 UUID，分类和版本只由后端数据库管理。
 
-畸形消息进死信流 `oj:judge:dead`（保留原始 payload（最多 64KiB）与原因）；结果成功写入 `oj:judge:results` 后才 ACK 输入。case 级附带 `output`/`feed`（各 64KiB 软上限；整任务文本共 1MiB 预算，超限在 message 标注）。生产评测使用 isolate 隔离进程，禁用网络并限制资源。
+畸形消息进死信流 `oj:judge:dead`（保留原始 payload（最多 64KiB）与原因）；结果成功写入 `oj:judge:results` 后才 ACK 输入。case 级附带完整 `output`/`feed`/`stage_a_output`，结果传输不设单文件 64KiB 或整任务 1MiB 截断预算；API 为每个文件独立生成最多 1KiB 预览，下载保留完整内容。生产评测使用 isolate 隔离进程，禁用网络并限制资源。
 
 结果按 `job_id:run_id:attempt` 幂等发布，写入结果或死信后才确认任务。发布失败的任务保留待重试，空闲任务会被自动回收。
 
@@ -69,3 +69,23 @@ go vet ./...
 持续验证入口：`bash ci/run.sh`（Go 竞态检查、编译与执行器/协议回归）。
 
 本地安全检查与修复记录见 [2026-10-14 记录](docs/security-review-2026-10-14.md)。MinIO 目标必须在 Worker 配置中固定；工作目录、缓存和凭据须由 Worker 用户独占。Redis 消费租约会在评测期间续期，只有当前任务所有者可以发布结果并确认任务。
+
+## 通信题与交互记录
+
+可直接使用的 Interactor、三种模式选手代码、harness、输入/答案及预期阶段
+输出见 [通信题完整模板](examples/communication/README.md)。模板通过当前
+通信执行器验证，涵盖正数、负数、边界值和阶段错误的输出保留。
+
+前两种通信模式的交互器参数为 `input judging-output answer b-stdout b-stdin`。
+使用 testlib 时调用 `registerInteraction(4, argv)`；A 使用标准输入输出，
+`argv[4]` 读取 B 输出，`argv[5]` 写入 B 输入。一个交互器保持状态，
+A 退出后 Worker 才启动 B。单次模式使用普通交互协议，仅运行一次。
+
+普通交互题的 `tests[].record_interaction` 默认开启。记录关闭后直接使用
+既有管道；开启时在现有转发协程中记录完整文本，不增加捕获文件
+或协程。输出资源限制仍由沙箱执行，记录与传输不另设截断预算。
+整次任务没有固定超时，测试点按题目/Subtask 配置限时；取消或失去租约仍终止任务。
+CE/UKE 使用 `message`（CE 另有 `compile_error`），不写入 checker。
+
+完整架构、三种提交模式及交互器示例见配套 API 仓库的
+`docs/communication.md`。API、前端和 Worker 须一起更新。

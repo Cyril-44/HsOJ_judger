@@ -70,11 +70,14 @@ type Runner interface {
 // ProcessSpec is used by interactive and communication executors. Each process
 // is launched independently, allowing every participant to have its own sandbox.
 type ProcessSpec struct {
-	Name    string
-	Command Command
-	Stdin   io.Reader
-	Stdout  io.Writer
-	Stderr  io.Writer
+	// StartAfter delays launch and its wall clock until this peer has exited.
+	StartAfter string
+	OnExit     func()
+	Name       string
+	Command    Command
+	Stdin      io.Reader
+	Stdout     io.Writer
+	Stderr     io.Writer
 }
 
 type ProcessResult struct {
@@ -105,6 +108,11 @@ func (r LocalRunner) Run(ctx context.Context, c Command) Result {
 }
 
 func (r LocalRunner) RunGroup(ctx context.Context, processes []ProcessSpec) []ProcessResult {
+	for _, spec := range processes {
+		if spec.StartAfter != "" {
+			return (FIFOGroupRunner{Runner: r}).RunGroup(ctx, processes)
+		}
+	}
 	if !r.AllowInsecure {
 		result := make([]ProcessResult, len(processes))
 		for i := range processes {
@@ -512,6 +520,16 @@ func NewIsolateRunner(binary string, boxBase int) *IsolateRunner {
 		runner.Taskset = path
 	}
 	return runner
+}
+
+// MaxParallelCases reserves enough boxes for every participant in a case.
+// Interactive participants must start together rather than fill the pool with
+// one half of each pair and wait for a box held by another pair.
+func (r *IsolateRunner) MaxParallelCases(processesPerCase int) int {
+	if processesPerCase < 1 {
+		return 0
+	}
+	return cap(r.boxes) / processesPerCase
 }
 
 func (IsolateRunner) Name() string { return "isolate" }

@@ -6,16 +6,19 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
 	"github.com/cyril/HsOJ_judger/internal/observability"
+	"github.com/cyril/HsOJ_judger/internal/scheduler"
 	"github.com/cyril/HsOJ_judger/internal/stream"
 )
 
 var ErrPublisherRequired = errors.New("result publisher is required")
 
 type Reclaimer interface {
+	// Reclaim returns at most one message, after an intake slot is reserved.
 	Reclaim(ctx context.Context) ([]stream.Message, error)
 }
 
@@ -31,6 +34,11 @@ type LeasedPublisher interface {
 
 type OncePublisher interface {
 	PublishResultOnce(ctx context.Context, identity string, result judge.JobResult) (string, error)
+}
+
+type ProgressPublisher interface {
+	PublishProgress(context.Context, judge.JobProgress) error
+	PublishLeasedProgress(context.Context, judge.JobProgress, stream.JobLease) error
 }
 
 type DeadLetterPublisher interface {
@@ -57,6 +65,45 @@ func (w *Worker) Run(ctx context.Context) error {
 		return ErrPublisherRequired
 	}
 	w.defaults()
+	ctx, cancel := context.WithCancel(ctx)
+	parallelism := w.Service.MaxConcurrent
+	if parallelism < 1 {
+		parallelism = 1
+	}
+	if w.Service.Allocator != nil && parallelism > w.Service.Allocator.Total() {
+		parallelism = w.Service.Allocator.Total()
+	}
+	if parallelism < 1 {
+		parallelism = 1
+	}
+	boxes := 0
+	if capacity, ok := w.Service.Runner.(interface{ MaxParallelCases(int) int }); ok {
+		boxes = capacity.MaxParallelCases(1)
+	}
+	pool := scheduler.NewPool(ctx, parallelism, boxes)
+	w.Service.Pool = pool
+	// Batch contexts only own compilation/files/results. Execution slots always
+	// belong to individual cases, shared across all active submissions.
+	inflight := max(2, parallelism)
+	w.Logger.Info("case scheduler ready", "parallel_cases", parallelism, "inflight_submissions", inflight)
+	jobs := make(chan stream.Message)
+	slots := make(chan struct{}, inflight)
+	var active sync.Map
+	var processors sync.WaitGroup
+	for range inflight {
+		processors.Add(1)
+		go func() {
+			defer processors.Done()
+			for message := range jobs {
+				if err := w.Process(ctx, message); err != nil && ctx.Err() == nil {
+					w.Logger.Error("job not acknowledged", "message_id", message.ID, "error", err)
+				}
+				active.Delete(message.ID)
+				<-slots
+			}
+		}()
+	}
+	defer func() { cancel(); close(jobs); processors.Wait(); pool.Close(); w.Service.Pool = nil }()
 	reclaimTimer := time.NewTicker(w.ReclaimEvery)
 	defer reclaimTimer.Stop()
 	metricsTimer := time.NewTicker(w.MetricsEvery)
@@ -65,17 +112,33 @@ func (w *Worker) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-reclaimTimer.C:
-			if err := w.reclaim(ctx); err != nil {
-				w.Logger.Error("stream reclaim failed", "error", err)
-			}
 		case <-metricsTimer.C:
 			w.Logger.Info("worker metrics", "snapshot", w.Metrics.Snapshot())
+			continue
+		case slots <- struct{}{}:
+		}
+		var message stream.Message
+		var err error
+		reclaimed := false
+		select {
+		case <-reclaimTimer.C:
+			if reclaimer, ok := w.Consumer.(Reclaimer); ok {
+				messages, e := reclaimer.Reclaim(ctx)
+				if e != nil {
+					w.Logger.Error("stream reclaim failed", "error", e)
+				} else if len(messages) > 0 {
+					message = messages[0]
+					reclaimed = true
+				}
+			}
 		default:
 		}
-		message, err := w.Consumer.Receive(ctx)
+		if !reclaimed {
+			message, err = w.Consumer.Receive(ctx)
+		}
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, stream.ErrClosed) {
+			<-slots
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, stream.ErrClosed) {
 				return nil
 			}
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -83,11 +146,19 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 			return err
 		}
-		if err := w.Process(ctx, message); err != nil {
-			if errors.Is(err, context.Canceled) {
-				return nil
-			}
-			w.Logger.Error("job not acknowledged", "message_id", message.ID, "error", err)
+		if _, duplicate := active.LoadOrStore(message.ID, struct{}{}); duplicate {
+			<-slots
+			continue
+		}
+		if reclaimed {
+			w.Metrics.Reclaimed.Add(1)
+		}
+		select {
+		case <-ctx.Done():
+			active.Delete(message.ID)
+			<-slots
+			return nil
+		case jobs <- message:
 		}
 	}
 }
@@ -174,7 +245,23 @@ func (w *Worker) Process(ctx context.Context, message stream.Message) error {
 		return nil
 	}
 
-	result := w.Service.Judge(ctx, job)
+	service := w.Service
+	if publisher, ok := w.Publisher.(ProgressPublisher); ok {
+		service.Progress = func(event judge.JobProgress) {
+			reportCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			var err error
+			if consumer, leased := w.Consumer.(LeaseConsumer); leased {
+				err = publisher.PublishLeasedProgress(reportCtx, event, consumer.Lease(message))
+			} else {
+				err = publisher.PublishProgress(reportCtx, event)
+			}
+			if err != nil {
+				w.Logger.Error("progress delivery failed; terminal result will reconcile cases", "job_id", job.JobID, "error", err)
+			}
+		}
+	}
+	result := service.Judge(ctx, job)
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
@@ -309,22 +396,4 @@ func (w *Worker) publishDeadLetter(ctx context.Context, reason string, message s
 		}
 	}
 	return errors.New("dead-letter publish retries exhausted")
-}
-
-func (w *Worker) reclaim(ctx context.Context) error {
-	reclaimer, ok := w.Consumer.(Reclaimer)
-	if !ok {
-		return nil
-	}
-	messages, err := reclaimer.Reclaim(ctx)
-	if err != nil {
-		return err
-	}
-	for _, message := range messages {
-		w.Metrics.Reclaimed.Add(1)
-		if err := w.Process(ctx, message); err != nil {
-			return err
-		}
-	}
-	return nil
 }

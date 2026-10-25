@@ -70,6 +70,31 @@ func TestDeploymentACLAllowsDeliveryAndLimitsEachIdentity(t *testing.T) {
 	}
 	p := stream.RedisPublisher{Client: worker, Stream: stream.ResultStream, Idempotency: "oj:idempotency:judge-result", TTL: time.Hour}
 	result := judge.JobResult{JobID: "acl-job", RunID: "acl-run", Attempt: 1}
+	progress := judge.JobProgress{JobID: "acl-job", RunID: "acl-run", Attempt: 1, Phase: judge.ProgressCompiling}
+	if err := p.PublishLeasedProgress(ctx, progress, c.Lease(message)); err != nil {
+		t.Fatal(err)
+	}
+	if err := operator.XClaim(ctx, &redis.XClaimArgs{Stream: stream.JobStream, Group: stream.JobGroup, Consumer: "new-owner", MinIdle: 0, Messages: []string{message.ID}}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.PublishLeasedProgress(ctx, progress, c.Lease(message)); err == nil {
+		t.Fatal("old owner published live progress after transfer")
+	}
+	if err := operator.XClaim(ctx, &redis.XClaimArgs{Stream: stream.JobStream, Group: stream.JobGroup, Consumer: "acl-fixture", MinIdle: 0, Messages: []string{message.ID}}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := api.XReadGroup(ctx, &redis.XReadGroupArgs{Group: stream.ResultGroup, Consumer: "api-fixture", Streams: []string{stream.ResultStream, ">"}, Count: 1}).Result()
+	if err != nil || len(messages) != 1 || len(messages[0].Messages) != 1 || messages[0].Messages[0].Values["message_type"] != judge.MessageTypeJobProgress {
+		t.Fatalf("live delivery: %v", err)
+	}
+	// Replay under the same API identity after a handler failure/restart.
+	replay, err := api.XReadGroup(ctx, &redis.XReadGroupArgs{Group: stream.ResultGroup, Consumer: "api-fixture", Streams: []string{stream.ResultStream, "0"}, Count: 1}).Result()
+	if err != nil || len(replay) != 1 || len(replay[0].Messages) != 1 {
+		t.Fatalf("pending live replay: %v", err)
+	}
+	if err := api.XAck(ctx, stream.ResultStream, stream.ResultGroup, replay[0].Messages[0].ID).Err(); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if _, err := p.PublishLeasedResultOnce(ctx, "acl-job:acl-run:1", result, c.Lease(message)); err != nil {
 			t.Fatal(err)

@@ -78,8 +78,9 @@ func uuidOf(nonce string, content []byte) string {
 
 // jobBuilder assembles a v3 job with its file table from a fake store.
 type jobBuilder struct {
-	store *fakeStore
-	job   judge.Job
+	store        *fakeStore
+	submissionID string
+	job          judge.Job
 }
 
 func newJobBuilder(problemType, language string) *jobBuilder {
@@ -105,11 +106,15 @@ func (b *jobBuilder) source(content []byte) { b.addSource(judge.RoleMain, conten
 
 func (b *jobBuilder) addSource(role string, content []byte) {
 	id := b.addFile(judge.FileSource, content)
+	if b.job.ProblemType == judge.ProblemOutputOnly {
+		b.submissionID = id
+		return
+	}
 	b.job.Sources = append(b.job.Sources, judge.SourceSpec{Role: role, FileID: id})
 }
 
 func (b *jobBuilder) testCase(caseID, input, answer string) {
-	test := judge.TestCase{CaseID: caseID}
+	test := judge.TestCase{CaseID: caseID, Submission: b.submissionID}
 	if input != "" {
 		test.Input = b.addFile(judge.FileInput, []byte(input))
 	}
@@ -122,6 +127,10 @@ func (b *jobBuilder) testCase(caseID, input, answer string) {
 func (b *jobBuilder) job2() judge.Job { return b.job }
 
 func runRequest(t *testing.T, job judge.Job, store *fakeStore) judge.JobResult {
+	t.Helper()
+	return DefaultRegistry().executors[job.ProblemType].Execute(context.Background(), testRequest(t, job, store))
+}
+func testRequest(t *testing.T, job judge.Job, store *fakeStore) Request {
 	t.Helper()
 	local := sandbox.LocalRunner{AllowInsecure: true}
 	request := Request{
@@ -138,7 +147,7 @@ func runRequest(t *testing.T, job judge.Job, store *fakeStore) judge.JobResult {
 	}
 	// the FileStore root must live inside the request work tree for isolation
 	request.Files = NewFileStore(job, object.NewRegistry(store), request.WorkRoot)
-	return DefaultRegistry().executors[job.ProblemType].Execute(context.Background(), request)
+	return request
 }
 
 func testlibDirForTest() string {

@@ -126,6 +126,17 @@ def verify():
                        JUDGE_CONSUMER="installed-worker-check", JUDGE_MAX_CONCURRENT_CASES="1")
             worker = launch([str(release / "bin/judge-worker")], env, "worker.log")
             cpp = '#include <iostream>\nint main(){long a,b;std::cin>>a>>b;std::cout<<a+b<<"\\n";}'
+            checker_source = '''#include "testlib.h"
+int main(int argc, char** argv) {
+  registerTestlibCmd(argc, argv);
+  if (!inf.seekEof()) {
+    int a = inf.readInt(), b = inf.readInt();
+    if (a + b != 42) quitf(_fail, "invalid input fixture");
+  }
+  if (!ans.seekEof() && ans.readInt() != 42) quitf(_fail, "invalid answer fixture");
+  if (ouf.readInt() != 42) quitf(_wa, "different answer");
+  quitf(_ok, "private files readable under umask 0077");
+}'''
             fixtures = [
                 ("cpp", "accepted", cpp),
                 ("c", "accepted", '#include <stdio.h>\nint main(){long a,b;scanf("%ld%ld",&a,&b);printf("%ld\\n",a+b);}'),
@@ -135,10 +146,18 @@ def verify():
                 ("python", "time_limit", "while True: pass"),
                 ("python", "output_limit_exceeded", "print('x'*20000)"),
                 ("cpp", "accepted", cpp),  # Reuse the compiled artifact under umask 0077.
+                ("python", "accepted", "a,b=map(int,input().split()); print(a+b)", "testlib"),
+                ("python", "wrong_answer", "print(0)", "testlib"),
+                ("python", "accepted", "a,b=map(int,open('input.in').read().split()); open('answer.out','w').write(str(a+b))", "testlib-file-io"),
+                ("", "accepted", "42\n", "testlib-output-only"),
+                ("python", "accepted", "print(42)", "testlib-empty"),
             ]
-            for index, (language, verdict, source) in enumerate(fixtures):
+            for index, fixture in enumerate(fixtures):
+                language, verdict, source = fixture[:3]
+                mode = fixture[3] if len(fixture) == 4 else "default"
                 files = []
-                for kind, content in (("source", source), ("input", "19 23\n"), ("answer", "42\n")):
+                for kind, content in (("source", source), ("input", "" if mode == "testlib-empty" else "19 23\n"),
+                                      ("answer", "" if mode == "testlib-empty" else "42\n")):
                     key, data = str(uuid.uuid4()), content.encode()
                     objects[key] = data
                     files.append(dict(id=key, object_key=key, kind=kind, bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
@@ -149,6 +168,16 @@ def verify():
                            sources=[dict(role="main", file_id=files[0]["id"])],
                            tests=[dict(case_id="sum", input=files[1]["id"], answer=files[2]["id"])],
                            limits=dict(cpu_ms=200, wall_ms=1000, memory_bytes=128 << 20, output_bytes=4096, processes=1), config={})
+                if mode.startswith("testlib"):
+                    key, data = str(uuid.uuid4()), checker_source.encode()
+                    objects[key] = data
+                    files.append(dict(id=key, object_key=key, kind="checker", bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
+                    job["config"]["checker"] = dict(kind="testlib", source=dict(file_id=key))
+                if mode == "testlib-file-io":
+                    job["config"]["file_io"] = dict(input="input.in", output="answer.out")
+                if mode == "testlib-output-only":
+                    job.update(problem_type="output_only", sources=[])
+                    job["tests"][0]["submission"] = files[0]["id"]
                 redis("hsoj-api", "XADD", "oj:judge:jobs", "*", "schema_version", "3", "message_type", "judge.job", "payload", json.dumps(job))
             deadline = time.monotonic() + 90
             while len(results) != len(expected):

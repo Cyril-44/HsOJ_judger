@@ -62,6 +62,7 @@ const (
 const (
 	CommunicationDualSource   = "dual_source"
 	CommunicationSingleSource = "single_source"
+	CommunicationSharedSource = "shared_source"
 )
 
 // Group scoring hints carried on each test.
@@ -94,9 +95,8 @@ const (
 	VerdictPathEscape         Verdict = "system_error"
 	VerdictInvalidJob         Verdict = "system_error"
 	VerdictUnsupportedProblem Verdict = "system_error"
-	// VerdictSkipped marks cases never executed: a failed dependency group
-	// gates the whole dependent group, and a 0-score case in a "min" group
-	// stops that group's remaining cases.
+	// VerdictSkipped represents historical unexecuted cases. Current scheduling
+	// executes every case regardless of subtask scoring and dependencies.
 	VerdictSkipped Verdict = "skipped"
 	// VerdictUnknownError ("UKE") accompanies a dead letter when the job was
 	// too malformed to grade: the API gets a terminal result immediately
@@ -116,19 +116,17 @@ const (
 	MaxObjectBytes  = int64(512 << 20)
 	MaxDependencies = 64
 	MaxParticipants = 64
-	MaxCPUMs        = int64(300000)
-	MaxWallMs       = int64(600000)
+	// Only duration representability bounds time settings; Wall defaults to 2*CPU.
+	MaxWallMs       = int64((1<<63 - 1) / time.Millisecond)
+	MaxCPUMs        = MaxWallMs / 2
 	MaxMemoryBytes  = int64(16 << 30)
 	MaxOutputBytes  = int64(512 << 20)
 	MaxProcesses    = 256
 	MaxConfigBytes  = 64 << 10
 	MaxCheckerBytes = 16 << 10
-	// MaxArtifactBytes is the soft cap for inline case artifacts (output/feed).
-	// Executors truncate before publishing; the API persists the full copy.
-	MaxArtifactBytes = 64 << 10
-	MaxFiles         = 1024
-	MaxSources       = 4
-	MaxHeaders       = 64
+	MaxFiles        = 1024
+	MaxSources      = 4
+	MaxHeaders      = 64
 	// MaxLanguageOptions bounds the problem-pinned compiler flag string.
 	MaxLanguageOptions = 256
 )
@@ -165,19 +163,20 @@ type SourceSpec struct {
 }
 
 // TestCase references input and answer files by table id. Both are optional;
-// a missing reference is an empty input/answer. The tests array arrives in
-// dependency-topological group order; Group is the 1-based group (subtask)
-// ordinal, Scoring is the group aggregation hint ("sum" or "min"), DependsOn
-// lists the group ordinals this group depends on, and Limits optionally
+// a missing reference is an empty input/answer. Array order defines stable case
+// numbers, not execution order. Group supports fair case scheduling; Scoring
+// and DependsOn describe API scoring and never gate execution. Limits optionally
 // overrides the job-level limits with the group's time/memory.
 type TestCase struct {
-	CaseID    string  `json:"case_id"`
-	Input     string  `json:"input,omitempty"`
-	Answer    string  `json:"answer,omitempty"`
-	Group     int     `json:"group,omitempty"`
-	Scoring   string  `json:"scoring,omitempty"`
-	DependsOn []int   `json:"depends_on,omitempty"`
-	Limits    *Limits `json:"limits,omitempty"`
+	Submission        string  `json:"submission,omitempty"`
+	RecordInteraction *bool   `json:"record_interaction,omitempty"`
+	CaseID            string  `json:"case_id"`
+	Input             string  `json:"input,omitempty"`
+	Answer            string  `json:"answer,omitempty"`
+	Group             int     `json:"group,omitempty"`
+	Scoring           string  `json:"scoring,omitempty"`
+	DependsOn         []int   `json:"depends_on,omitempty"`
+	Limits            *Limits `json:"limits,omitempty"`
 }
 
 // FileRef is the generic "reference by file id" shape used by configs.
@@ -309,6 +308,8 @@ type CaseResult struct {
 	CaseNo         int     `json:"case_no"`
 	Verdict        Verdict `json:"verdict"`
 	Score          int     `json:"score"`
+	StageATimeMS   *int64  `json:"stage_a_time_ms,omitempty"`
+	StageBTimeMS   *int64  `json:"stage_b_time_ms,omitempty"`
 	TimeMS         int64   `json:"time_ms"`
 	WallTimeMS     int64   `json:"wall_time_ms,omitempty"`
 	MemoryKB       int64   `json:"peak_memory_kb,omitempty"`
@@ -317,11 +318,16 @@ type CaseResult struct {
 	Stderr         string  `json:"stderr,omitempty"`
 	CheckerMessage string  `json:"checker_message,omitempty"`
 	Message        string  `json:"message,omitempty"`
-	// Output carries the contestant program's raw stdout text; Feed carries
-	// what the interactor streamed to the contestant (interactive only). Both
-	// are truncated to MaxArtifactBytes by the executors before publishing.
-	Output string `json:"output,omitempty"`
-	Feed   string `json:"feed,omitempty"`
+	// Output carries contestant output, or the final phase file for communication.
+	// Feed is the interactor-to-contestant stream (interactive only). StageAOutput
+	// is the complete file passed to phase B. These have no transport-size cap;
+	// process output limits still apply during execution.
+	Output                string `json:"output,omitempty"`
+	Feed                  string `json:"feed,omitempty"`
+	StageAOutput          string `json:"stage_a_output,omitempty"`
+	OutputTruncated       bool   `json:"output_truncated,omitempty"`
+	FeedTruncated         bool   `json:"feed_truncated,omitempty"`
+	StageAOutputTruncated bool   `json:"stage_a_output_truncated,omitempty"`
 }
 
 type JobResult struct {
@@ -526,6 +532,13 @@ func (j Job) validateTests() error {
 	seen := make(map[string]bool, len(j.Tests))
 	for i := range j.Tests {
 		test := &j.Tests[i]
+		if j.ProblemType == ProblemOutputOnly {
+			if _, err := j.File(test.Submission, FileSource); err != nil {
+				return fmt.Errorf("tests[%d].submission: %w", i, err)
+			}
+		} else if test.Submission != "" {
+			return errors.New("submission files are only valid for output-only problems")
+		}
 		if !safeID(test.CaseID) {
 			return fmt.Errorf("tests[%d].case_id is required and must be safe", i)
 		}
@@ -605,9 +618,12 @@ func (j Job) validateConfig() error {
 	}
 	if j.Config.Communication != nil {
 		switch j.Config.Communication.Mode {
-		case CommunicationDualSource, CommunicationSingleSource:
+		case CommunicationDualSource, CommunicationSingleSource, CommunicationSharedSource:
 		default:
 			return fmt.Errorf("unsupported communication mode %q", j.Config.Communication.Mode)
+		}
+		if j.Config.Communication.Harness != nil && j.Config.Communication.Mode != CommunicationSingleSource {
+			return errors.New("harness is only valid for single_source communication")
 		}
 		if j.Config.Communication.Harness != nil {
 			if _, err := j.File(j.Config.Communication.Harness.FileID, FileHarness); err != nil {
@@ -659,8 +675,8 @@ func (j Job) validateByProblem() error {
 			return errors.New("language is required")
 		}
 	case ProblemOutputOnly:
-		if err := j.requireSources(1, RoleMain); err != nil {
-			return err
+		if len(j.Sources) != 0 {
+			return errors.New("output-only submissions use per-test submission files")
 		}
 	case ProblemInteractive:
 		if err := j.requireSources(1, RoleMain); err != nil {
@@ -687,12 +703,16 @@ func (j Job) validateByProblem() error {
 			if err := j.requireSources(2, RoleMain, RolePartner); err != nil {
 				return err
 			}
-		case CommunicationSingleSource:
+		case CommunicationSharedSource:
+			if j.Config.Communication.Harness != nil {
+				return errors.New("shared_source does not accept a harness")
+			}
 			if err := j.requireSources(1, RoleMain); err != nil {
 				return err
 			}
-			if j.Config.Communication.Harness == nil {
-				return errors.New("single_source communication requires config.communication.harness")
+		case CommunicationSingleSource:
+			if err := j.requireSources(1, RoleMain); err != nil {
+				return err
 			}
 		}
 	}
@@ -828,7 +848,7 @@ func (r *JobResult) Validate() error {
 		default:
 			return fmt.Errorf("case_results[%d] has invalid verdict %q", i, c.Verdict)
 		}
-		if c.TimeMS < 0 || c.MemoryKB < 0 || c.OutputBytes < 0 {
+		if c.TimeMS < 0 || c.MemoryKB < 0 || c.OutputBytes < 0 || !validStageTimes(c.TimeMS, c.StageATimeMS, c.StageBTimeMS) {
 			return fmt.Errorf("case_results[%d] has negative resource usage", i)
 		}
 		if c.ExitCode < -1 || c.ExitCode > 255 {
@@ -836,9 +856,6 @@ func (r *JobResult) Validate() error {
 		}
 		if len(c.Stderr) > 4096 || len(c.CheckerMessage) > 4096 || len(c.Message) > 4096 {
 			return fmt.Errorf("case_results[%d] message exceeds the result limit", i)
-		}
-		if len(c.Output) > MaxArtifactBytes || len(c.Feed) > MaxArtifactBytes {
-			return fmt.Errorf("case_results[%d] artifact exceeds the result limit", i)
 		}
 		newTotal, overflow := addInt64(total, c.TimeMS)
 		if overflow {

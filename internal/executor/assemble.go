@@ -237,14 +237,34 @@ func linkSingleSourceProgram(ctx context.Context, request Request, store *FileSt
 		"-o", destination, harnessCopy, userCopy,
 	}
 	args = append(args, strings.Fields(job.LanguageOptions)...)
-	result := request.Runner.Run(ctx, sandbox.Command{
+	runner := request.Compiler.Runner
+	if runner == nil {
+		runner = request.Runner
+	}
+	result := runner.Run(ctx, sandbox.Command{
 		Program: args[0], Args: args[1:], Dir: runDir,
 		Limits: sandbox.Limits{Wall: 60 * time.Second, CPU: 30 * time.Second,
 			MemoryBytes: 1 << 30, OutputBytes: 16 << 20, Processes: 64},
 		Mounts: mounts, Env: []string{"PATH=/usr/bin:/bin"},
+		StderrPath: filepath.Join(runDir, "compiler.stderr"), StdoutPath: filepath.Join(runDir, "compiler.stdout"),
 	})
-	if result.SandboxError || result.Err != nil || result.ExitCode != 0 {
-		return fmt.Errorf("harness link failed")
+	if result.SandboxError {
+		return fmt.Errorf("harness compiler unavailable")
+	}
+	if result.TimedOut {
+		return &linkCompileError{outcome: compiler.FileResult{Failure: compiler.FailureTimeLimit, Message: "compilation time limit exceeded"}}
+	}
+	if result.MemoryLimit {
+		return &linkCompileError{outcome: compiler.FileResult{Failure: compiler.FailureMemoryLimit, Message: "compilation memory limit exceeded"}}
+	}
+	if result.OutputLimit {
+		return &linkCompileError{outcome: compiler.FileResult{Failure: compiler.FailureOutputLimit, Message: "compiler output limit exceeded"}}
+	}
+	if result.ExitCode != 0 {
+		return &linkCompileError{outcome: compiler.FileResult{Failure: compiler.FailureCompileError, Message: sanitizeMessage(boundedFileMessage(filepath.Join(runDir, "compiler.stderr"), judge.MaxCheckerBytes))}}
+	}
+	if result.Err != nil {
+		return fmt.Errorf("harness compiler unavailable")
 	}
 	return os.Chmod(destination, 0755)
 }

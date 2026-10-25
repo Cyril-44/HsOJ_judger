@@ -85,8 +85,9 @@ func (c *RedisConsumer) Reclaim(ctx context.Context) ([]Message, error) {
 	if !c.configured() {
 		return nil, errors.New("redis consumer is not configured")
 	}
-	if c.ClaimAfter <= 0 {
-		c.ClaimAfter = time.Minute
+	claimAfter := c.ClaimAfter
+	if claimAfter <= 0 {
+		claimAfter = time.Minute
 	}
 	start := c.reclaimCursor
 	if start == "" {
@@ -94,7 +95,7 @@ func (c *RedisConsumer) Reclaim(ctx context.Context) ([]Message, error) {
 	}
 	result, next, err := c.Client.XAutoClaim(ctx, &redis.XAutoClaimArgs{
 		Stream: c.Stream, Group: c.Group, Consumer: c.Consumer,
-		MinIdle: c.ClaimAfter, Start: start, Count: 1,
+		MinIdle: claimAfter, Start: start, Count: 1,
 	}).Result()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
@@ -155,9 +156,6 @@ func (p RedisPublisher) PublishResult(ctx context.Context, messageType string, p
 	if err != nil {
 		return err
 	}
-	if len(body) > MaxMessageBytes {
-		return errors.New("result exceeds stream byte limit")
-	}
 	if p.Client == nil || p.Stream == "" {
 		return errors.New("redis publisher is not configured")
 	}
@@ -200,9 +198,6 @@ func (p RedisPublisher) publishOnce(ctx context.Context, identity string, payloa
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
-	}
-	if len(body) > MaxMessageBytes {
-		return "", errors.New("result exceeds stream byte limit")
 	}
 	ttl := p.TTL
 	if ttl <= 0 {

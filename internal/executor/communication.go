@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/cyril/HsOJ_judger/internal/checker"
@@ -14,16 +16,8 @@ import (
 	"github.com/cyril/HsOJ_judger/internal/sandbox"
 )
 
-// CommunicationExecutor runs multi-party problems. A trusted testlib
-// interactor orchestrates the contestant processes:
-//
-//   - dual_source: two full contestant programs. Each participant's stdout is
-//     forwarded to the interactor's stdin as "<role>\t<line>"; lines the
-//     interactor writes as "<role>\t<line>" are routed to that participant's
-//     stdin. The interactor receives [input, answer, roles...] as argv.
-//   - single_source: harness.cpp and the submission are linked into one
-//     program that interacts with the interactor exactly like an interactive
-//     submission ([input, answer] argv, plain stdio).
+// CommunicationExecutor uses one live interactor. Two-process modes run A
+// to completion before starting B; single_source uses the ordinary interactive path.
 type CommunicationExecutor struct{}
 
 func (CommunicationExecutor) Kind() string { return judge.ProblemCommunication }
@@ -34,12 +28,18 @@ func (CommunicationExecutor) Execute(ctx context.Context, request Request) judge
 	if request.GroupRunner == nil || request.Runner == nil {
 		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, "communication sandbox is not configured"), start, time.Now())
 	}
+	if job.Config.Communication.Mode == judge.CommunicationSingleSource && job.Config.Communication.Harness == nil {
+		return (InteractiveExecutor{}).Execute(ctx, request)
+	}
 	interactorEntry, err := request.Files.Entry(job.Config.Interactor.FileID, judge.FileInteractor)
 	if err != nil {
 		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, "interactor file is missing"), start, time.Now())
 	}
-	interactorBuild, _ := compileTestlibProgram(ctx, request, request.Files, interactorEntry, request.WorkRoot, "interactor")
+	interactorBuild, interactorOutcome := compileTestlibProgram(ctx, request, request.Files, interactorEntry, request.WorkRoot, "interactor")
 	if interactorBuild == nil {
+		if interactorOutcome.Failure == compiler.FailureCompileError {
+			return interactorCompileTerminal(job, interactorOutcome.Message, start)
+		}
 		return trustedCompileTerminal(job, start)
 	}
 	defer interactorBuild.Cleanup()
@@ -49,23 +49,24 @@ func (CommunicationExecutor) Execute(ctx context.Context, request Request) judge
 		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, "language is not configured"), start, time.Now())
 	}
 
-	results := make([]judge.CaseResult, len(job.Tests))
+	stages := map[string]programFactory{}
 	switch job.Config.Communication.Mode {
 	case judge.CommunicationSingleSource:
 		binary, err := buildSingleSourceProgram(ctx, request, definition)
 		if err != nil {
-			reason := "harness preparation failed"
-			if err == errLinkFailure {
-				reason = "harness link failed"
+			if failure, ok := err.(*linkCompileError); ok {
+				return compileTerminal(job, failure.outcome, start)
 			}
-			return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, reason), start, time.Now())
+			return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, "harness preparation failed"), start, time.Now())
 		}
-		results = runGroupedCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
-			return runInteractiveCase(ctx, request, index, linkedProgramFactory(binary), interactorBuild.Executable)
-		})
-	case judge.CommunicationDualSource:
-		builds := map[string]*compiler.FileBuild{}
-		for _, role := range []string{judge.RoleMain, judge.RolePartner} {
+		defer os.RemoveAll(filepath.Dir(binary))
+		stages[judge.RoleMain], stages[judge.RolePartner] = linkedProgramFactory(binary), linkedProgramFactory(binary)
+	case judge.CommunicationDualSource, judge.CommunicationSharedSource:
+		roles := []string{judge.RoleMain}
+		if job.Config.Communication.Mode == judge.CommunicationDualSource {
+			roles = append(roles, judge.RolePartner)
+		}
+		for _, role := range roles {
 			unit, err := assembleUnit(ctx, request.Files, job, role, definition.Extension)
 			if err != nil {
 				return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, fetchFailure(err)), start, time.Now())
@@ -75,12 +76,20 @@ func (CommunicationExecutor) Execute(ctx context.Context, request Request) judge
 				return compileTerminal(job, outcome, start)
 			}
 			defer build.Cleanup()
-			builds[role] = build
+			stages[role] = func(dir string) (string, []string, error) { return stageProgramIn(build, dir) }
 		}
-		results = runGroupedCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
-			return runSequentialPhases(ctx, request, index, builds, interactorBuild.Executable)
-		})
+		if job.Config.Communication.Mode == judge.CommunicationSharedSource {
+			stages[judge.RolePartner] = stages[judge.RoleMain]
+		}
+	default:
+		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, "unsupported communication mode"), start, time.Now())
 	}
+	results := runCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
+		if job.Config.Communication.Mode == judge.CommunicationSingleSource {
+			return runInteractiveCase(ctx, request, index, stages[judge.RoleMain], interactorBuild.Executable)
+		}
+		return runCommunicationCase(ctx, request, index, stages, interactorBuild.Executable)
+	})
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }
 
@@ -102,12 +111,15 @@ func buildSingleSourceProgram(ctx context.Context, request Request, definition c
 	}
 	binary := filepath.Join(dir, "program")
 	if err := linkSingleSourceProgram(ctx, request, request.Files, job, unit, harness, binary); err != nil {
-		return "", errLinkFailure
+		os.RemoveAll(dir)
+		return "", err
 	}
 	return binary, nil
 }
 
-var errLinkFailure = fmt.Errorf("harness link failed")
+type linkCompileError struct{ outcome compiler.FileResult }
+
+func (e *linkCompileError) Error() string { return e.outcome.Message }
 
 func linkedProgramFactory(binary string) programFactory {
 	return func(dir string) (string, []string, error) {
@@ -122,222 +134,192 @@ func linkedProgramFactory(binary string) programFactory {
 	}
 }
 
-// runSequentialPhases implements the two-phase dual-source protocol:
-//
-//	phase 1 — main ↔ interactor(argv: in, out1)：interactor 写出 out1；
-//	phase 2 — partner ↔ interactor(argv: in, out2, out1)：interactor 读入
-//	          阶段一的 out1，写出最终 out2 并以退出码/quitp 给出判定与分数。
-//
-// 阶段二的结果即本测试点结果；两个程序与 interactor 的对话各算各的时限。
-func runSequentialPhases(ctx context.Context, request Request, index int, builds map[string]*compiler.FileBuild, interactorPath string) judge.CaseResult {
-	out1, phase1 := runCommPhase(ctx, request, index, judge.RoleMain, builds, interactorPath, "")
-	if out1 != "" {
-		defer os.Remove(out1)
-	}
-	if phase1.Verdict == judge.VerdictSystemError {
-		return phase1
-	}
-	out2, phase2 := runCommPhase(ctx, request, index, judge.RolePartner, builds, interactorPath, out1)
-	if out2 != "" {
-		defer os.Remove(out2)
-	}
-	return phase2
-}
-
-// runCommPhase runs one participant against a fresh interactor invocation.
-// interactorOut is the previous phase's answer file ("" for phase 1); it is
-// staged read-only beside the input as the third argv file.  The phase's own
-// answer is written by the interactor to argv[2] and copied back to a host
-// temp path, returned for the next phase (or judged directly).
-func runCommPhase(ctx context.Context, request Request, index int, role string, builds map[string]*compiler.FileBuild, interactorPath, interactorOut string) (string, judge.CaseResult) {
-	job := request.Job
-	test := job.Tests[index]
+// A uses the interactor's stdin/stdout. argv[4] and argv[5] are B's
+// stdout-reader and stdin-writer FIFO paths. The same interactor stays alive.
+func runCommunicationCase(ctx context.Context, request Request, index int, stages map[string]programFactory, interactorPath string) judge.CaseResult {
+	job, test := request.Job, request.Job.Tests[index]
 	base := caseResult(job, index, test, judge.VerdictSystemError, 0)
-	caseDir, err := os.MkdirTemp(request.WorkRoot, "comm-phase-")
+	dir, err := os.MkdirTemp(request.WorkRoot, "communication-case-")
 	if err != nil {
-		base.Message = "create case workspace failed"
-		return "", base
+		base.Message = "create communication workspace failed"
+		return base
 	}
-	defer os.RemoveAll(caseDir)
-	input := filepath.Join(caseDir, "input")
+	defer os.RemoveAll(dir)
+	input, answer := filepath.Join(dir, "input"), filepath.Join(dir, "answer")
 	if err := stageCaseFile(ctx, request, test.Input, judge.FileInput, input, "input"); err != nil {
-		return "", fetchCaseFailure(base, err)
+		return fetchCaseFailure(base, err)
 	}
-	// interactor argv：[in, out(本阶段可写), out1(上一阶段答案，仅阶段二)]。
-	outLocal := filepath.Join(caseDir, "phase-out")
-	if err := os.WriteFile(outLocal, nil, 0600); err != nil {
-		base.Message = "prepare phase output failed"
-		return "", base
+	if err := stageCaseFile(ctx, request, test.Answer, judge.FileAnswer, answer, "answer"); err != nil {
+		return fetchCaseFailure(base, err)
 	}
-	fileArgs := []string{input, outLocal}
-	if interactorOut != "" {
-		shared := filepath.Join(caseDir, "out1")
-		if err := copyFileSimple(interactorOut, shared); err != nil {
-			base.Message = "stage phase output failed"
-			return "", base
-		}
-		fileArgs = append(fileArgs, shared)
+	interactorDir := filepath.Join(dir, "interactor")
+	output := filepath.Join(dir, "judging-output")
+	if err := os.WriteFile(output, nil, 0600); err != nil {
+		base.Message = "prepare interactor output failed"
+		return base
 	}
-
-	userDir := filepath.Join(caseDir, "user")
-	interactorDir := filepath.Join(caseDir, "interactor")
-	if err := os.MkdirAll(userDir, 0755); err != nil {
-		base.Message = "create process workspace failed"
-		return "", base
-	}
-	if err := os.MkdirAll(interactorDir, 0755); err != nil {
-		base.Message = "create process workspace failed"
-		return "", base
-	}
-	userProgram, userArgs, err := stageProgramIn(builds[role], userDir)
-	if err != nil {
-		base.Message = "prepare participant failed"
-		return "", base
-	}
-	interactorProgram, interactorArgs, err := stageBinaryIn(interactorPath, interactorDir, fileArgs...)
+	program, args, err := stageBinaryIn(interactorPath, interactorDir, input, output, answer)
 	if err != nil {
 		base.Message = "prepare interactor failed"
-		return "", base
+		return base
 	}
-
-	userStdout := filepath.Join(caseDir, "user.stdout")
-	userStderr := filepath.Join(caseDir, "user.stderr")
-	interactorStderr := filepath.Join(caseDir, "interactor.stderr")
-	feedPath := filepath.Join(caseDir, "feed")
-	userStdoutFile, err := os.OpenFile(userStdout, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	pipesDir := filepath.Join(dir, "pipes")
+	if err := os.Mkdir(pipesDir, 0711); err != nil {
+		base.Message = "create communication pipes failed"
+		return base
+	}
+	bInput, bInputAnchor, err := communicationFIFO(filepath.Join(pipesDir, "b.stdin"))
 	if err != nil {
-		base.Message = "prepare output capture failed"
-		return "", base
+		base.Message = "create B input pipe failed"
+		return base
 	}
-	defer userStdoutFile.Close()
-	feedFile, err := os.OpenFile(feedPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	defer bInput.Close()
+	defer bInputAnchor.Close()
+	bOutputAnchor, bOutput, err := communicationFIFO(filepath.Join(pipesDir, "b.stdout"))
 	if err != nil {
-		base.Message = "prepare feed capture failed"
-		return "", base
+		base.Message = "create B output pipe failed"
+		return base
 	}
-	defer feedFile.Close()
-
-	userToJudge, judgeToUser, closePipes, err := makePipePair()
+	defer bOutputAnchor.Close()
+	defer bOutput.Close()
+	aToJudge, judgeToA, closeA, err := makePipePair()
 	if err != nil {
-		base.Message = "create interactive pipes failed"
-		return "", base
+		base.Message = "create A pipes failed"
+		return base
 	}
-	defer closePipes()
+	defer closeA()
+	captureA, captureB := newStreamCapture(aToJudge.writer, true), newStreamCapture(bOutput, true)
+	args = append(args, filepath.Join(pipesDir, "b.stdout"), filepath.Join(pipesDir, "b.stdin"))
 	lease, err := leaseCPU(ctx, request)
 	if err != nil {
 		base.Message = "cpu allocation failed"
-		return "", base
+		return base
 	}
 	defer lease.Release()
 	effective := caseLimits(job, test)
-	limits := sandbox.Limits{
-		Wall: effective.Wall(), CPU: effective.CPU(), MemoryBytes: effective.Memory(),
-		OutputBytes: effective.Output(), Processes: effective.ProcessCount(),
-	}
-	specs := []sandbox.ProcessSpec{
-		{
-			Name: role, Stdin: judgeToUser.reader,
-			Stdout: &startWriter{writer: &teeWriter{pipe: userToJudge.writer, capture: userStdoutFile}},
-			Command: sandbox.Command{
-				Program: userProgram, Args: userArgs, Dir: userDir, Limits: limits,
-				StderrPath: userStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
-				Mounts: []sandbox.Mount{{Host: userDir, Container: userDir, ReadOnly: true}},
-			},
-		},
-		{
-			Name: "interactor", Stdin: userToJudge.reader,
-			Stdout: &teeWriter{pipe: judgeToUser.writer, capture: feedFile},
-			Command: sandbox.Command{
-				Program: interactorProgram, Args: interactorArgs, Dir: interactorDir,
-				Limits:     interactorLimits(job, test),
-				StderrPath: interactorStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
-				Mounts: []sandbox.Mount{
-					{Host: interactorDir, Container: interactorDir, ReadOnly: true},
-					{Host: caseDir, Container: caseDir, ReadOnly: true},
-				},
-			},
-		},
-	}
-	caseCtx, cancel := context.WithTimeout(ctx, effective.Wall())
-	defer cancel()
-	processResults := request.GroupRunner.RunGroup(caseCtx, specs)
-	closePipes()
-	userResult, judgeResult := processResult(processResults, role), processResult(processResults, "interactor")
-	base.TimeMS = maxDuration(userResult.Elapsed, judgeResult.Elapsed).Milliseconds()
-	base.MemoryKB = maxI64(userResult.MaxMemoryKB, judgeResult.MaxMemoryKB)
-	base.OutputBytes = fileSize(userStdout)
-	base.ExitCode = normalizeExitCode(userResult.ExitCode)
-	base.Stderr = boundedFileMessage(userStderr, 4096)
-	var outputTruncated, feedTruncated bool
-	base.Output, outputTruncated = artifactText(userStdout, judge.MaxArtifactBytes)
-	base.Feed, feedTruncated = artifactText(feedPath, judge.MaxArtifactBytes)
-	finish := func(outPath string) (string, judge.CaseResult) {
-		if outputTruncated {
-			base.Message = noteArtifactTruncation(base.Message, "output")
+	limits := sandbox.Limits{Wall: effective.Wall(), CPU: effective.CPU(), MemoryBytes: effective.Memory(), OutputBytes: effective.Output(), Processes: effective.ProcessCount()}
+	specs := make([]sandbox.ProcessSpec, 0, 3)
+	for _, role := range []string{judge.RoleMain, judge.RolePartner} {
+		userDir := filepath.Join(dir, role)
+		if err := os.MkdirAll(userDir, 0755); err != nil {
+			base.Message = "create participant workspace failed"
+			return base
 		}
-		if feedTruncated {
-			base.Message = noteArtifactTruncation(base.Message, "feed")
+		executable, arguments, err := stages[role](userDir)
+		if err != nil {
+			base.Message = "prepare participant failed"
+			return base
 		}
-		return outPath, base
+		spec := sandbox.ProcessSpec{Name: role, Stdin: judgeToA.reader, Stdout: captureA.writer(), Command: sandbox.Command{
+			Program: executable, Args: arguments, Dir: userDir, Limits: limits,
+			StderrPath: filepath.Join(dir, role+".stderr"), Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
+			Mounts: []sandbox.Mount{{Host: userDir, Container: userDir, ReadOnly: true}},
+		}}
+		if role == judge.RolePartner {
+			spec.StartAfter, spec.Stdin, spec.Stdout = judge.RoleMain, bInput, captureB.writer()
+		}
+		specs = append(specs, spec)
 	}
-	// 阶段答案：interactor 对 argv[2]（out1 副本）的写入是本阶段产物。
-	hostOut, outErr := copyPhaseOutput(interactorArgs, request.WorkRoot, interactorLimits(job, test).OutputBytes)
-	if outErr != nil {
-		base.Verdict, base.Message = judge.VerdictSystemError, "collect phase output failed"
-		return finish("")
+	var closeAnchors sync.Once
+	specs = append(specs, sandbox.ProcessSpec{Name: "interactor", Stdin: aToJudge.reader, Stdout: judgeToA.writer,
+		OnExit: func() { closeAnchors.Do(func() { bInputAnchor.Close(); bOutputAnchor.Close() }) },
+		Command: sandbox.Command{Program: program, Args: args, Dir: interactorDir, Limits: interactorLimits(job, test),
+			StderrPath: filepath.Join(dir, "interactor.stderr"), Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
+			Mounts: []sandbox.Mount{{Host: pipesDir, Container: pipesDir, ReadOnly: true}, {Host: interactorDir, Container: interactorDir, ReadOnly: true}},
+		},
+	})
+	// Each participant gets its own deadline at launch. The interactor's budget
+	// covers both phases; waiting for A never consumes B's execution budget.
+	specs[2].Command.Limits.Wall = maxDuration(specs[2].Command.Limits.Wall, 2*effective.Wall())
+	results := request.GroupRunner.RunGroup(ctx, specs)
+	a, b, controller := processResult(results, judge.RoleMain), processResult(results, judge.RolePartner), processResult(results, "interactor")
+	aTime, bTime := a.CPUTime.Milliseconds(), b.CPUTime.Milliseconds()
+	base.StageATimeMS, base.StageBTimeMS = &aTime, &bTime
+	base.TimeMS, base.WallTimeMS = aTime+bTime, a.Elapsed.Milliseconds()+b.Elapsed.Milliseconds()
+	base.MemoryKB = maxI64(a.MaxMemoryKB, b.MaxMemoryKB)
+	base.StageAOutput, base.StageAOutputTruncated = captureA.text()
+	base.Output, base.OutputTruncated = captureB.text()
+	base.OutputBytes = captureA.bytes + captureB.bytes
+	base.Stderr = boundedStageText(stageStderr("A", boundedFileMessage(specs[0].Command.StderrPath, 4096)) + stageStderr("B", boundedFileMessage(specs[1].Command.StderrPath, 4096)))
+	if base.TimeMS > effective.CPU().Milliseconds() {
+		base.Verdict, base.Message = judge.VerdictTimeLimit, "combined A/B time limit exceeded"
+		return base
 	}
-	userVerdict, message := classifyExecution(userResult, userStderr)
-	base.Verdict, base.Message = userVerdict, message
-	if userVerdict != judge.VerdictAccepted {
-		return finish(hostOut)
+	if !controller.SandboxError && !controller.TimedOut && checker.IsWrongAnswerExit(controller.ExitCode) &&
+		!a.TimedOut && !a.MemoryLimit && !a.OutputLimit && !b.TimedOut && !b.MemoryLimit && !b.OutputLimit {
+		base.Verdict, base.CheckerMessage = judge.VerdictWrongAnswer, boundedFileMessage(specs[2].Command.StderrPath, 4096)
+		return base
 	}
+	for i, user := range []sandbox.Result{a, b} {
+		verdict, message := classifyExecution(user, specs[i].Command.StderrPath)
+		if verdict != judge.VerdictAccepted {
+			base.Verdict, base.Message, base.ExitCode = verdict, message, normalizeExitCode(user.ExitCode)
+			return base
+		}
+	}
+	diagnostic := boundedFileMessage(specs[2].Command.StderrPath, 4096)
 	switch {
-	case judgeResult.SandboxError:
-		base.Verdict, base.Message = judge.VerdictSystemError, "interactor sandbox failed"
-	case judgeResult.TimedOut:
-		base.Verdict, base.Message = judge.VerdictSystemError, "interactor time limit exceeded"
-	case judgeResult.ExitCode == checker.ExitOk:
-		base.Verdict, base.Score = judge.VerdictAccepted, 100
-	case checker.IsWrongAnswerExit(judgeResult.ExitCode):
-		base.Verdict, base.Message = judge.VerdictWrongAnswer, boundedFileMessage(interactorStderr, 4096)
-		base.CheckerMessage = boundedFileMessage(interactorStderr, 4096)
+	case controller.SandboxError:
+		base.Message = "interactor sandbox failed"
+	case controller.TimedOut:
+		base.Message = "interactor time limit exceeded"
+	case controller.ExitCode == checker.ExitOk:
+		base.Verdict, base.Score, base.CheckerMessage = judge.VerdictAccepted, 100, diagnostic
+	case checker.IsWrongAnswerExit(controller.ExitCode):
+		base.Verdict, base.CheckerMessage = judge.VerdictWrongAnswer, diagnostic
 	default:
-		if points, max, found := checker.PointsOutcomeRaw(readAll(interactorStderr)); found {
-			ratio := points / scoreMaximum(job)
-			if max > 0 {
-				ratio = points / max
+		if points, maximum, ok := checker.PointsOutcomeRaw([]byte(diagnostic)); ok {
+			if maximum <= 0 {
+				maximum = scoreMaximum(job)
 			}
-			base.Verdict = judge.VerdictAccepted
-			base.Score = clampPercent(ratio * 100)
-			return finish(hostOut)
+			base.Verdict, base.Score, base.CheckerMessage = judge.VerdictAccepted, clampPercent(points/maximum*100), diagnostic
+		} else {
+			base.Message = fmt.Sprintf("interactor failed (exit %d): %s", controller.ExitCode, diagnostic)
 		}
-		base.Verdict = judge.VerdictSystemError
-		base.Message = fmt.Sprintf("interactor failed (exit %d): %s", judgeResult.ExitCode, boundedFileMessage(interactorStderr, 512))
 	}
-	return finish(hostOut)
+	return base
 }
 
-// copyPhaseOutput copies the interactor's argv[2] (the staged answer copy)
-// out to a host temp file so the next phase (or judging) can read it after
-// this phase's workspace is cleaned up.
-func copyPhaseOutput(interactorArgs []string, root string, limit int64) (string, error) {
-	if len(interactorArgs) < 2 {
-		return "", nil
+// Open both ends before any process starts so the interactor can open B's
+// streams in either order. Anchors close when the interactor exits, delivering EOF.
+func communicationFIFO(path string) (*os.File, *os.File, error) {
+	if err := syscall.Mkfifo(path, 0666); err != nil {
+		return nil, nil, err
 	}
-	staged := interactorArgs[1]
-	out, err := os.CreateTemp(root, "comm-phase-out-")
+	if err := os.Chmod(path, 0666); err != nil {
+		return nil, nil, err
+	}
+	readFD, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(out.Name())
-		return "", err
+	reader := os.NewFile(uintptr(readFD), path)
+	writeFD, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		reader.Close()
+		return nil, nil, err
 	}
-	if err := copyFileLimit(staged, out.Name(), 0600, limit); err != nil {
-		_ = os.Remove(out.Name())
-		return "", err
+	writer := os.NewFile(uintptr(writeFD), path)
+	for _, fd := range []int{readFD, writeFD} {
+		if err := syscall.SetNonblock(fd, false); err != nil {
+			reader.Close()
+			writer.Close()
+			return nil, nil, err
+		}
 	}
-	return out.Name(), nil
+	return reader, writer, nil
+}
+func boundedStageText(text string) string {
+	if len(text) > 4096 {
+		return trimPartialRune(text[:4000]) + "\n[truncated]"
+	}
+	return text
+}
+func stageStderr(stage, text string) string {
+	if text == "" {
+		return ""
+	}
+	return boundedStageText("[" + stage + "]\n" + text + "\n")
 }
 
 // scoreMaximum returns the configured quitp upper bound (default 1 = the

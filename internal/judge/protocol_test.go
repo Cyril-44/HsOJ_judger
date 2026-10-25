@@ -32,6 +32,9 @@ func validJob(problemType string) Job {
 		Tests:   []TestCase{{CaseID: "case", Input: input.ID, Answer: answer.ID}},
 	}
 	switch problemType {
+	case ProblemOutputOnly:
+		job.Sources = nil
+		job.Tests[0].Submission = source.ID
 	case ProblemInteractive:
 		interactor := entry("dddd4444", FileInteractor)
 		job.Files = append(job.Files, interactor)
@@ -56,6 +59,26 @@ func TestValidateAcceptsAllProblemTypes(t *testing.T) {
 		if err := job.Validate(); err != nil {
 			t.Fatalf("%s: %v", problemType, err)
 		}
+	}
+}
+
+func TestOutputOnlyRequiresPerTestSubmittedFiles(t *testing.T) {
+	for _, change := range []func(*Job){
+		func(j *Job) { j.Tests[0].Submission = "" },
+		func(j *Job) { j.Tests[0].Submission = j.Tests[0].Answer },
+		func(j *Job) { j.Tests[0].Submission = uuid("ffff6666") },
+		func(j *Job) { j.Sources = []SourceSpec{{Role: RoleMain, FileID: j.Tests[0].Submission}} },
+	} {
+		job := validJob(ProblemOutputOnly)
+		change(&job)
+		if err := job.Validate(); err == nil {
+			t.Fatal("accepted invalid output-only file mapping")
+		}
+	}
+	job := validJob(ProblemTraditional)
+	job.Tests[0].Submission = job.Sources[0].FileID
+	if err := job.Validate(); err == nil {
+		t.Fatal("traditional job accepted answer-upload mapping")
 	}
 }
 
@@ -163,23 +186,27 @@ func TestDecodeRejectsUnknownFields(t *testing.T) {
 	}
 }
 
-func TestCaseResultArtifactLimits(t *testing.T) {
+func TestCaseResultAcceptsCompleteLargeArtifacts(t *testing.T) {
 	result := JobResult{JobID: "j", RunID: "r", Attempt: 1, Verdict: VerdictAccepted, CaseCount: 1,
 		StartedAt: time.Unix(1, 0), FinishedAt: time.Unix(2, 0),
 		CaseResults: []CaseResult{{JobID: "j", RunID: "r", CaseID: "a", CaseNo: 1,
 			Verdict: VerdictAccepted, Score: 100,
-			Output: strings.Repeat("x", MaxArtifactBytes), Feed: strings.Repeat("y", MaxArtifactBytes)}}}
+			Output: strings.Repeat("x", 700_000), Feed: strings.Repeat("y", 700_000), StageAOutput: strings.Repeat("z", 700_000)}}}
 	if err := result.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	result.CaseResults[0].Output += "x"
-	if err := result.Validate(); err == nil {
-		t.Fatal("oversized output artifact was not rejected")
+}
+
+func TestTimeLimitsOnlyRejectDurationOverflow(t *testing.T) {
+	for _, ms := range []int64{90_000, 600_001, MaxCPUMs} {
+		if err := validateLimits(Limits{CPUMs: ms, WallMs: ms * 2}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	result.CaseResults[0].Output = "ok"
-	result.CaseResults[0].Feed += "y"
-	if err := result.Validate(); err == nil {
-		t.Fatal("oversized feed artifact was not rejected")
+	for _, limits := range []Limits{{CPUMs: MaxCPUMs + 1}, {WallMs: MaxWallMs + 1}, {CPUMs: -1}, {WallMs: -1}} {
+		if err := validateLimits(limits); err == nil {
+			t.Fatalf("invalid duration accepted: %+v", limits)
+		}
 	}
 }
 

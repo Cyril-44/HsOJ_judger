@@ -49,31 +49,21 @@ func TestInteractiveWrongAnswer(t *testing.T) {
 }
 
 func TestCommunicationDualSource(t *testing.T) {
-	// 顺序两阶段协议：阶段一 interactor 只见 main，把它问出的值写进 out1；
-	// 阶段二 interactor 读 out1（argv[3]），把值发给 partner 并验收回显。
-	interactor := strings.Join([]string{
-		"#include \"testlib.h\"",
-		"#include <bits/stdc++.h>",
-		"using namespace std;",
-		"int main(int argc, char** argv) {",
-		"  registerInteraction(argc, argv);",
-		"  if (argc >= 4) {",
-		"    ifstream prev(argv[3]); string expected; prev >> expected;",
-		"    cout << expected << endl << flush;",
-		"    string reply; if (!getline(cin, reply)) quitf(_wa, \"no partner reply\");",
-		"    istringstream rs(reply); string tok; rs >> tok;",
-		"    if (tok != expected) quitf(_wa, \"bad partner reply\");",
-		"    quitf(_ok, \"exchange complete\");",
-		"  } else {",
-		"    cout << \"SEND\" << endl << flush;",
-		"    string line; if (!getline(cin, line)) quitf(_wa, \"no main reply\");",
-		"    istringstream ss(line); string tok; ss >> tok;",
-		"    if (tok != \"42\") quitf(_wa, \"bad main reply\");",
-		"    ofstream out(argv[2]); out << tok << endl;",
-		"    quitf(_ok, \"phase1 complete\");",
-		"  }",
-		"}",
-	}, "\n")
+	// One interactor retains A's result and exchanges with B on separate pipes.
+	interactor := `#include "testlib.h"
+#include <fstream>
+#include <iostream>
+int main(int argc,char** argv){
+ registerInteraction(4,argv);
+ std::cout<<"SEND"<<std::endl;
+ std::string first;std::cin>>first;
+ if(first!="42")quitf(_wa,"bad A reply");
+ std::ifstream fromB(argv[4]);std::ofstream toB(argv[5]);
+ toB<<first<<std::endl;
+ std::string second;fromB>>second;
+ if(second!=first)quitf(_wa,"bad B reply");
+ quitf(_ok,"both programs accepted");
+}`
 	b := newJobBuilder(judge.ProblemCommunication, "python")
 	b.addSource(judge.RoleMain, []byte("import sys\nline = sys.stdin.readline().rstrip('\\n')\nif line.endswith('SEND'):\n    print('42', flush=True)\n"))
 	b.addSource(judge.RolePartner, []byte("import sys\nvalue = sys.stdin.readline().rstrip('\\n')\nprint(value, flush=True)\n"))
@@ -92,7 +82,7 @@ func TestCommunicationSingleSource(t *testing.T) {
 		"#include <bits/stdc++.h>",
 		"using namespace std;",
 		"int main(int argc, char** argv) {",
-		"  registerInteraction(argc, argv);",
+		"  registerInteraction(4, argv);",
 		"  cout << \"VALUE\" << endl << flush;",
 		"  string line;",
 		"  if (!getline(cin, line)) quitf(_wa, \"no reply\");",

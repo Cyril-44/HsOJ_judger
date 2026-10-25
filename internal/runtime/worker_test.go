@@ -61,7 +61,7 @@ func TestMalformedMessageIsNotAckedWithoutDeadLetter(t *testing.T) {
 
 func TestSemanticValidationProducesSystemError(t *testing.T) {
 	job := outputOnlyJob()
-	job.Tests[0].Input = job.Sources[0].FileID
+	job.Tests[0].Input = job.Tests[0].Submission
 	message := jobMessage(t, job)
 	consumer := &fakeConsumer{}
 	publisher := &fakePublisher{}
@@ -227,8 +227,8 @@ func outputOnlyJob() judge.Job {
 		ProblemID: "problem", ProblemType: judge.ProblemOutputOnly,
 		Storage: judge.StorageSpec{Kind: judge.StorageMinio, Endpoint: "objects.test:9000", Bucket: "hs-oj"},
 		Files:   []judge.FileEntry{source, answer},
-		Sources: []judge.SourceSpec{{Role: judge.RoleMain, FileID: source.ID}},
-		Tests:   []judge.TestCase{{CaseID: "case", Answer: answer.ID}},
+		Sources: []judge.SourceSpec{},
+		Tests:   []judge.TestCase{{CaseID: "case", Answer: answer.ID, Submission: source.ID}},
 	}
 }
 
@@ -271,4 +271,40 @@ func TestMalformedIdentifiedJobIsNotAcknowledgedBeforeItsTerminalResult(t *testi
 	if len(consumer.acked) != 0 || len(dead.messages) != 1 {
 		t.Fatal("input was acknowledged without a durable terminal result")
 	}
+}
+
+// Executor receives the original cancellation context, without a whole-job timer.
+func TestJudgeDoesNotAddAWholeJobDeadline(t *testing.T) {
+	for _, parentDeadline := range []bool{false, true} {
+		ctx := context.Background()
+		cancel := func() {}
+		if parentDeadline {
+			ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
+		}
+		registry := executor.NewRegistry()
+		probe := deadlineProbeExecutor{t: t, parent: ctx}
+		if err := registry.Register(probe); err != nil {
+			t.Fatal(err)
+		}
+		result := (JudgeService{Executors: registry, WorkRoot: t.TempDir()}).Judge(ctx, outputOnlyJob())
+		cancel()
+		if result.Verdict != judge.VerdictAccepted {
+			t.Fatal(result.Verdict)
+		}
+	}
+}
+
+type deadlineProbeExecutor struct {
+	t      *testing.T
+	parent context.Context
+}
+
+func (deadlineProbeExecutor) Kind() string { return judge.ProblemOutputOnly }
+func (p deadlineProbeExecutor) Execute(ctx context.Context, request executor.Request) judge.JobResult {
+	deadline, has := ctx.Deadline()
+	expected, expectedHas := p.parent.Deadline()
+	if has != expectedHas || !deadline.Equal(expected) {
+		p.t.Error("runtime added or changed the parent deadline")
+	}
+	return (fakeExecutor{}).Execute(ctx, request)
 }

@@ -1,82 +1,31 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://hs-oj.example/schemas/judge-protocol-v3.json",
-  "title": "HS OJ judge protocol v3",
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "schema_version",
-    "message_type",
-    "payload"
-  ],
-  "properties": {
-    "schema_version": {
-      "const": 3
-    },
-    "message_type": {
-      "enum": [
-        "judge.job",
-        "judge.job_result"
-      ]
-    },
-    "payload": true
-  },
-  "allOf": [
-    {
-      "if": {
-        "properties": {
-          "message_type": {
-            "const": "judge.job"
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "$ref": "#/$defs/job"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "message_type": {
-            "const": "judge.job_result"
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "$ref": "#/$defs/job-result"
-          }
-        }
-      }
-    }
-  ],
-  "$defs": {
-    "safe-id": {
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://hsoj.local/api/judge-protocol.schema.json",
+  "title": "HsOJ judge transport protocol v3",
+  "description": "Redis Stream message contract between the API and the external judge worker. XADD fields: schema_version=3, message_type (judge.job | judge.job_progress | judge.job_result), payload (the domain object itself as JSON — never a nested envelope; the worker parses payloads with DisallowUnknownFields and rejects unknown fields). v3 replaces the /tmp bootstrap-directory transfer with an object-store exchange: the job carries a file table (uuid + object key + sha256/bytes) plus a storage endpoint pointer, and the worker downloads the bytes itself using its own MinIO credentials. Progress shares the result stream: compiling, case_started and case_finished. It carries identity and bounded metrics only; terminal results remain authoritative.",
+  "definitions": {
+    "safe_id": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
     },
     "uuid": {
       "type": "string",
-      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      "format": "uuid"
     },
     "sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
     },
-    "object-key": {
-      "$ref": "#/$defs/uuid",
-      "description": "Flat immutable object UUID; must equal the file id."
+    "object_key": {
+      "$ref": "#/definitions/uuid",
+      "description": "Flat immutable object UUID, equal to file id."
     },
-    "header-name": {
+    "header_name": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.(h|hpp|hh)$"
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"
     },
-    "file-kind": {
+    "file_kind": {
+      "type": "string",
       "enum": [
         "source",
         "input",
@@ -85,11 +34,10 @@
         "interactor",
         "harness",
         "header",
-        "wrap",
-        "data"
+        "wrap"
       ]
     },
-    "file-entry": {
+    "file": {
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -101,25 +49,24 @@
       ],
       "properties": {
         "id": {
-          "$ref": "#/$defs/uuid"
+          "$ref": "#/definitions/uuid"
         },
         "kind": {
-          "$ref": "#/$defs/file-kind"
+          "$ref": "#/definitions/file_kind"
         },
         "object_key": {
-          "$ref": "#/$defs/object-key"
+          "$ref": "#/definitions/object_key"
         },
         "sha256": {
-          "$ref": "#/$defs/sha256"
+          "$ref": "#/definitions/sha256"
         },
         "bytes": {
           "type": "integer",
-          "minimum": 0,
-          "maximum": 536870912
+          "minimum": 0
         }
       }
     },
-    "file-ref": {
+    "file_ref": {
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -127,7 +74,257 @@
       ],
       "properties": {
         "file_id": {
-          "$ref": "#/$defs/uuid"
+          "$ref": "#/definitions/uuid"
+        }
+      }
+    },
+    "checker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "default",
+            "token",
+            "testlib"
+          ],
+          "description": "default = worker built-in comparison; token = whitespace-insensitive; testlib = compile the referenced testlib-compatible checker.cpp."
+        },
+        "source": {
+          "$ref": "#/definitions/file_ref"
+        }
+      },
+      "description": "Traditional/output_only jobs always carry it; kind=testlib requires source referencing a checker-kind file, other kinds must omit source."
+    },
+    "communication": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "single_source",
+            "dual_source",
+            "shared_source"
+          ],
+          "description": "dual_source: compile two programs; shared_source: compile one program once and start it twice. A exits before B starts, with one interactor alive throughout. single_source: ordinary one-process interaction, with an optional linked harness."
+        },
+        "harness": {
+          "$ref": "#/definitions/file_ref"
+        }
+      },
+      "description": "For dual_source/shared_source: one interactor uses stdin/stdout for A, argv[4] is the FIFO reading B stdout, argv[5] writes B stdin. First three arguments are input, judging-output and answer. single_source uses ordinary testlib interaction arguments."
+    },
+    "header_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "file_id"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/definitions/header_name"
+        },
+        "file_id": {
+          "$ref": "#/definitions/uuid"
+        }
+      }
+    },
+    "wrap": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "Fragments concatenated around the user source at compile time; at least one part required, each referencing a wrap-kind file.",
+      "properties": {
+        "prepend": {
+          "$ref": "#/definitions/file_ref"
+        },
+        "append": {
+          "$ref": "#/definitions/file_ref"
+        }
+      }
+    },
+    "job_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Per-problem judge configuration; every code asset is referenced by file-table id, never inlined. interactive requires interactor; communication requires interactor + communication.",
+      "properties": {
+        "checker": {
+          "$ref": "#/definitions/checker"
+        },
+        "interactor": {
+          "$ref": "#/definitions/file_ref"
+        },
+        "communication": {
+          "$ref": "#/definitions/communication"
+        },
+        "headers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/header_file"
+          },
+          "description": "Files placed next to the user source so it can #include them."
+        },
+        "wrap": {
+          "$ref": "#/definitions/wrap"
+        },
+        "file_io": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "input",
+            "output"
+          ],
+          "properties": {
+            "input": {
+              "type": "string",
+              "maxLength": 128,
+              "description": "Plain file name the submission reads instead of stdin (staged in the case run directory)."
+            },
+            "output": {
+              "type": "string",
+              "maxLength": 128,
+              "description": "Plain file name the submission writes instead of stdout; the judge reads it back as the answer."
+            }
+          },
+          "description": "File IO redirection (traditional problems only)."
+        },
+        "judge": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "score_max": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1000000000.0
+            }
+          },
+          "description": "Interactor quitp score upper bound (default 1)."
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "file_id"
+      ],
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": [
+            "main",
+            "partner"
+          ],
+          "description": "partner is only valid for communication mode=dual_source (exactly one main + one partner there; all other types have exactly one main)."
+        },
+        "file_id": {
+          "$ref": "#/definitions/uuid"
+        },
+        "prepend_file_id": {
+          "$ref": "#/definitions/uuid",
+          "description": "Per-source compile wrap fragment prepended before this source (dual-source communication)."
+        },
+        "append_file_id": {
+          "$ref": "#/definitions/uuid",
+          "description": "Per-source compile wrap fragment appended after this source (dual-source communication)."
+        }
+      }
+    },
+    "test": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "case_id"
+      ],
+      "properties": {
+        "case_id": {
+          "$ref": "#/definitions/safe_id"
+        },
+        "input": {
+          "$ref": "#/definitions/uuid",
+          "description": "Optional; references an input-kind file."
+        },
+        "answer": {
+          "$ref": "#/definitions/uuid",
+          "description": "Optional; references an answer-kind file."
+        },
+        "limits": {
+          "$ref": "#/definitions/limits",
+          "description": "Optional per-test override of the job-level limits (group-level time/memory). Absent = use the job limits."
+        },
+        "group": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based subtask ordinal used to interleave case scheduling fairly. Array position defines stable case numbering, not execution order. All subtasks are dispatched together and cases share one global pool across submissions."
+        },
+        "scoring": {
+          "type": "string",
+          "enum": [
+            "sum",
+            "min"
+          ],
+          "description": "Group aggregation metadata (sum or minimum percentage). Every case executes independently; only the API applies subtask scoring."
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Group ordinals used by API scoring. An unsatisfied dependency makes the dependent subtask score zero, without delaying or skipping its cases in the worker."
+        },
+        "record_interaction": {
+          "type": "boolean",
+          "default": true,
+          "description": "Record complete bidirectional streams. False forwards directly without capture buffers/files."
+        },
+        "submission": {
+          "$ref": "#/definitions/uuid",
+          "description": "Required for output_only: the source-kind UUID of this testcase's submitted answer file. Forbidden for other problem types."
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cpu_ms",
+        "wall_ms",
+        "memory_bytes",
+        "output_bytes",
+        "processes"
+      ],
+      "properties": {
+        "cpu_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "wall_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Bytes (problem limits are stored in KB; multiply by 1024)."
+        },
+        "output_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "processes": {
+          "type": "integer",
+          "minimum": 1
         }
       }
     },
@@ -137,7 +334,8 @@
       "required": [
         "kind",
         "endpoint",
-        "bucket"
+        "bucket",
+        "use_ssl"
       ],
       "properties": {
         "kind": {
@@ -145,219 +343,53 @@
         },
         "endpoint": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}$"
+          "minLength": 1
         },
         "bucket": {
-          "$ref": "#/$defs/safe-id"
+          "type": "string",
+          "minLength": 1
         },
         "use_ssl": {
-          "type": "boolean",
-          "default": false
+          "type": "boolean"
         }
-      }
-    },
-    "limits": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "cpu_ms": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 300000
-        },
-        "wall_ms": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 600000
-        },
-        "memory_bytes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 17179869184
-        },
-        "output_bytes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 536870912
-        },
-        "processes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 256
-        }
-      }
-    },
-    "test-case": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "case_id"
-      ],
-      "properties": {
-        "case_id": {
-          "$ref": "#/$defs/safe-id"
-        },
-        "group": {
-          "$ref": "#/$defs/safe-id"
-        },
-        "input": {
-          "$ref": "#/$defs/uuid"
-        },
-        "answer": {
-          "$ref": "#/$defs/uuid"
-        },
-        "weight": {
-          "type": "number",
-          "minimum": 0,
-          "maximum": 1000000
-        },
-        "files": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/case-file"
-          },
-          "description": "Optional per-case data files for file-IO problems. Read files are staged read-only; write files land in a per-case writable directory."
-        }
-      }
-    },
-    "source-spec": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "role",
-        "file_id"
-      ],
-      "properties": {
-        "role": {
-          "enum": [
-            "main",
-            "partner"
-          ]
-        },
-        "file_id": {
-          "$ref": "#/$defs/uuid"
-        }
-      }
-    },
-    "checker-config": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "kind": {
-          "enum": [
-            "default",
-            "token",
-            "testlib"
-          ]
-        },
-        "source": {
-          "$ref": "#/$defs/file-ref"
-        }
-      }
-    },
-    "communication-config": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "mode"
-      ],
-      "properties": {
-        "mode": {
-          "enum": [
-            "dual_source",
-            "single_source"
-          ]
-        },
-        "harness": {
-          "$ref": "#/$defs/file-ref"
-        }
-      }
-    },
-    "header-spec": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "file_id"
-      ],
-      "properties": {
-        "name": {
-          "$ref": "#/$defs/header-name"
-        },
-        "file_id": {
-          "$ref": "#/$defs/uuid"
-        }
-      }
-    },
-    "wrap-config": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "prepend": {
-          "$ref": "#/$defs/file-ref",
-          "description": "Optional wrap file concatenated before the submission source."
-        },
-        "append": {
-          "$ref": "#/$defs/file-ref",
-          "description": "Optional wrap file concatenated after the submission source."
-        }
-      }
-    },
-    "problem-config": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "checker": {
-          "$ref": "#/$defs/checker-config"
-        },
-        "interactor": {
-          "$ref": "#/$defs/file-ref"
-        },
-        "communication": {
-          "$ref": "#/$defs/communication-config"
-        },
-        "headers": {
-          "type": "array",
-          "maxItems": 64,
-          "items": {
-            "$ref": "#/$defs/header-spec"
-          }
-        },
-        "wrap": {
-          "$ref": "#/$defs/wrap-config"
-        }
-      }
+      },
+      "description": "Non-secret object-store pointer; the worker authenticates with its own credentials and verifies sha256/bytes after download."
     },
     "job": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "job_id",
+        "submission_id",
         "run_id",
         "attempt",
+        "problem_id",
         "problem_type",
-        "storage",
+        "tests",
+        "limits",
+        "config",
         "files",
-        "tests"
+        "storage"
       ],
       "properties": {
         "job_id": {
-          "$ref": "#/$defs/safe-id"
+          "$ref": "#/definitions/safe_id"
         },
         "submission_id": {
-          "$ref": "#/$defs/safe-id"
+          "$ref": "#/definitions/uuid"
         },
         "run_id": {
-          "$ref": "#/$defs/safe-id"
+          "$ref": "#/definitions/safe_id"
         },
         "attempt": {
           "type": "integer",
           "minimum": 1
         },
         "problem_id": {
-          "$ref": "#/$defs/safe-id"
+          "$ref": "#/definitions/safe_id"
         },
         "problem_type": {
+          "type": "string",
           "enum": [
             "traditional",
             "interactive",
@@ -367,84 +399,56 @@
         },
         "language": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 64
-        },
-        "storage": {
-          "$ref": "#/$defs/storage"
-        },
-        "files": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 1024,
-          "items": {
-            "$ref": "#/$defs/file-entry"
-          }
+          "enum": [
+            "",
+            "go",
+            "cpp",
+            "c",
+            "python",
+            "java",
+            "pascal"
+          ]
         },
         "sources": {
           "type": "array",
-          "maxItems": 4,
           "items": {
-            "$ref": "#/$defs/source-spec"
+            "$ref": "#/definitions/source"
           }
         },
         "tests": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 10000,
           "items": {
-            "$ref": "#/$defs/test-case"
+            "$ref": "#/definitions/test"
           }
         },
         "limits": {
-          "$ref": "#/$defs/limits"
+          "$ref": "#/definitions/limits"
         },
         "config": {
-          "$ref": "#/$defs/problem-config"
+          "$ref": "#/definitions/job_config"
         },
-        "created_at": {
-          "type": "string",
-          "format": "date-time"
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/file"
+          }
         },
-        "language_version": {
-          "type": "string",
-          "enum": [
-            "11",
-            "14",
-            "17",
-            "20",
-            "23"
-          ],
-          "description": "Compiler std selector: cpp 11|14|17|20|23, c 11|17. Applies to every compiled problem type."
+        "storage": {
+          "$ref": "#/definitions/storage"
         },
         "language_options": {
           "type": "string",
           "maxLength": 256,
-          "description": "Optional problem-pinned extra compiler flags (server-validated charset). Split on whitespace and appended to the compiler argv verbatim; never a shell string."
+          "description": "Problem-pinned compile flags; the worker appends them split on whitespace to its compile argv."
+        },
+        "language_version": {
+          "type": "string",
+          "maxLength": 64
         }
       },
       "allOf": [
-        {
-          "if": {
-            "properties": {
-              "problem_type": {
-                "const": "traditional"
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "language",
-              "sources"
-            ],
-            "properties": {
-              "sources": {
-                "minItems": 1,
-                "maxItems": 1
-              }
-            }
-          }
-        },
         {
           "if": {
             "properties": {
@@ -454,70 +458,49 @@
             }
           },
           "then": {
-            "required": [
-              "sources"
-            ],
             "properties": {
               "sources": {
-                "minItems": 1,
-                "maxItems": 1
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "problem_type": {
-                "const": "interactive"
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "language",
-              "sources"
-            ],
-            "properties": {
-              "sources": {
-                "minItems": 1,
-                "maxItems": 1
+                "maxItems": 0
               },
-              "config": {
-                "required": [
-                  "interactor"
-                ]
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "problem_type": {
-                "const": "communication"
+              "tests": {
+                "items": {
+                  "required": [
+                    "submission"
+                  ]
+                }
               }
             }
           },
-          "then": {
+          "else": {
             "required": [
+              "sources",
               "language"
             ],
             "properties": {
-              "config": {
-                "required": [
-                  "interactor",
-                  "communication"
-                ]
+              "sources": {
+                "minItems": 1
+              },
+              "language": {
+                "minLength": 1
+              },
+              "tests": {
+                "items": {
+                  "not": {
+                    "required": [
+                      "submission"
+                    ]
+                  }
+                }
               }
             }
           }
         }
       ]
     },
-    "case-result": {
+    "case_result": {
       "type": "object",
-      "additionalProperties": false,
+      "description": "Per-test report. verdict carries the outcome (the API derives status when persisting); memory is reported as peak_memory_kb.",
+      "additionalProperties": true,
       "required": [
         "job_id",
         "run_id",
@@ -528,40 +511,35 @@
       ],
       "properties": {
         "job_id": {
-          "$ref": "#/$defs/safe-id"
+          "$ref": "#/definitions/safe_id"
         },
         "run_id": {
-          "$ref": "#/$defs/safe-id"
+          "$ref": "#/definitions/safe_id"
         },
         "case_id": {
-          "$ref": "#/$defs/safe-id"
+          "$ref": "#/definitions/safe_id"
         },
         "case_no": {
           "type": "integer",
           "minimum": 1
         },
-        "group": {
-          "$ref": "#/$defs/safe-id"
+        "cpu_id": {
+          "type": "integer",
+          "minimum": 0
         },
         "verdict": {
-          "enum": [
-            "accepted",
-            "wrong_answer",
-            "time_limit",
-            "memory_limit",
-            "output_limit_exceeded",
-            "runtime_error",
-            "compile_error",
-            "system_error",
-            "skipped"
-          ]
+          "type": "string"
         },
         "score": {
-          "type": "integer",
+          "type": "number",
           "minimum": 0,
           "maximum": 100
         },
         "time_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wall_time_ms": {
           "type": "integer",
           "minimum": 0
         },
@@ -574,37 +552,68 @@
           "minimum": 0
         },
         "exit_code": {
-          "type": "integer",
-          "minimum": -128,
-          "maximum": 255
+          "type": "integer"
         },
-        "stderr": {
-          "type": "string",
-          "maxLength": 4096
-        },
-        "checker_message": {
-          "type": "string",
-          "maxLength": 4096
-        },
-        "message": {
-          "type": "string",
-          "maxLength": 4096
+        "input": {
+          "type": "string"
         },
         "output": {
-          "type": "string",
-          "maxLength": 65536,
-          "description": "Optional inline artifact: the contestant program's raw stdout text. Soft cap 64KiB; truncated by the worker with 'output truncated' noted in message."
+          "type": "string"
+        },
+        "stderr": {
+          "type": "string"
         },
         "feed": {
           "type": "string",
-          "maxLength": 65536,
-          "description": "Optional inline artifact (interactive only): the stream content the interactor wrote to the contestant. Soft cap 64KiB; truncated by the worker with 'feed truncated' noted in message."
+          "description": "Complete recorded interactor-to-contestant stream."
+        },
+        "checker_message": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string",
+          "description": "Direct execution/compilation/system diagnostic, never aliased into checker_message."
+        },
+        "sandbox": {
+          "type": "string"
+        },
+        "stage_a_output": {
+          "type": "string",
+          "description": "Complete communication A transfer file supplied to B. output is the complete B final file."
+        },
+        "output_truncated": {
+          "type": "boolean",
+          "description": "Whether this report contains only a captured prefix; current workers capture complete output."
+        },
+        "feed_truncated": {
+          "type": "boolean",
+          "description": "Whether this report contains only a captured prefix; current workers capture complete output."
+        },
+        "stage_a_output_truncated": {
+          "type": "boolean",
+          "description": "Whether this report contains only a captured prefix; current workers capture complete output."
+        },
+        "stage_a_time_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Contestant CPU time for the individual communication participant; time_ms is A+B. Omitted on ordinary single-process and historical results."
+        },
+        "stage_b_time_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Contestant CPU time for the individual communication participant; time_ms is A+B. Omitted on ordinary single-process and historical results."
         }
+      },
+      "dependencies": {
+        "stage_b_time_ms": [
+          "stage_a_time_ms"
+        ]
       }
     },
-    "job-result": {
+    "job_result": {
       "type": "object",
-      "additionalProperties": false,
+      "description": "The API decodes results tolerantly: fields emitted by newer workers are ignored, not rejected.",
+      "additionalProperties": true,
       "required": [
         "job_id",
         "run_id",
@@ -612,57 +621,42 @@
         "verdict",
         "score",
         "case_count",
-        "case_results",
-        "total_time_ms",
-        "peak_memory_kb",
-        "started_at",
-        "finished_at"
+        "case_results"
       ],
       "properties": {
         "job_id": {
-          "$ref": "#/$defs/safe-id"
+          "$ref": "#/definitions/safe_id"
+        },
+        "submission_id": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/safe_id"
+            }
+          ],
+          "description": "Optional linkage echoed from the job."
+        },
+        "revision_no": {
+          "type": "integer",
+          "minimum": 1
         },
         "run_id": {
-          "$ref": "#/$defs/safe-id"
+          "$ref": "#/definitions/safe_id"
         },
         "attempt": {
           "type": "integer",
           "minimum": 1
         },
-        "submission_id": {
-          "$ref": "#/$defs/safe-id"
-        },
-        "problem_id": {
-          "$ref": "#/$defs/safe-id"
-        },
         "verdict": {
-          "enum": [
-            "accepted",
-            "wrong_answer",
-            "time_limit",
-            "memory_limit",
-            "output_limit_exceeded",
-            "runtime_error",
-            "compile_error",
-            "system_error",
-            "uke"
-          ],
-          "description": "uke (unknown error): terminal result published alongside a dead letter when the job was too malformed to grade; carries no case results and score 0."
+          "type": "string"
         },
         "score": {
-          "type": "integer",
+          "type": "number",
           "minimum": 0,
           "maximum": 100
         },
         "case_count": {
           "type": "integer",
-          "minimum": 0
-        },
-        "case_results": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/case-result"
-          }
+          "minimum": 1
         },
         "total_time_ms": {
           "type": "integer",
@@ -672,13 +666,18 @@
           "type": "integer",
           "minimum": 0
         },
-        "compile_error": {
-          "type": "string",
-          "maxLength": 16384
+        "problem_id": {
+          "$ref": "#/definitions/safe_id"
         },
         "message": {
+          "type": "string"
+        },
+        "compile_error": {
           "type": "string",
-          "maxLength": 4096
+          "description": "Full compiler log on compile_error verdicts; the API persists it as the revision's compileOutput artifact (case-level messages are the fallback)."
+        },
+        "sandbox": {
+          "type": "string"
         },
         "started_at": {
           "type": "string",
@@ -688,36 +687,258 @@
           "type": "string",
           "format": "date-time"
         },
-        "sandbox": {
-          "type": "string",
-          "maxLength": 64
+        "compiler_version": {
+          "type": "string"
+        },
+        "isolate_version": {
+          "type": "string"
+        },
+        "case_results": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/case_result"
+          }
         }
       }
     },
-    "case-file": {
+    "case_progress": {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "name",
-        "file_id",
-        "access"
+        "case_id",
+        "case_no"
       ],
       "properties": {
-        "name": {
+        "case_id": {
           "type": "string",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
         },
-        "file_id": {
-          "$ref": "#/$defs/uuid"
+        "case_no": {
+          "type": "integer",
+          "minimum": 1
         },
-        "access": {
+        "verdict": {
+          "type": "string",
           "enum": [
-            "read",
-            "write"
+            "accepted",
+            "wrong_answer",
+            "time_limit",
+            "memory_limit",
+            "output_limit_exceeded",
+            "runtime_error",
+            "compile_error",
+            "system_error",
+            "skipped",
+            "uke"
           ]
+        },
+        "score": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "time_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wall_time_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "memory_kb": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stage_a_time_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Contestant CPU time for the individual communication participant; time_ms is A+B. Omitted on ordinary single-process and historical results."
+        },
+        "stage_b_time_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Contestant CPU time for the individual communication participant; time_ms is A+B. Omitted on ordinary single-process and historical results."
         }
       },
-      "description": "Reserved file-IO surface: a case-scoped data file the submission may read or write inside its sandbox."
+      "dependencies": {
+        "stage_b_time_ms": [
+          "stage_a_time_ms"
+        ]
+      }
+    },
+    "job_progress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "job_id",
+        "run_id",
+        "attempt",
+        "phase"
+      ],
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "phase": {
+          "enum": [
+            "compiling",
+            "case_started",
+            "case_finished"
+          ]
+        },
+        "case": {
+          "$ref": "#/definitions/case_progress"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "phase": {
+                "const": "compiling"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "case"
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "case"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "phase": {
+                "const": "case_finished"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "case": {
+                "required": [
+                  "verdict"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "phase": {
+                "const": "case_started"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "case": {
+                "not": {
+                  "required": [
+                    "verdict"
+                  ]
+                },
+                "properties": {
+                  "score": {
+                    "const": 0
+                  },
+                  "time_ms": {
+                    "const": 0
+                  },
+                  "wall_time_ms": {
+                    "const": 0
+                  },
+                  "memory_kb": {
+                    "const": 0
+                  },
+                  "stage_a_time_ms": false,
+                  "stage_b_time_ms": false
+                }
+              }
+            }
+          }
+        }
+      ]
     }
-  }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "3"
+        },
+        "message_type": {
+          "const": "judge.job"
+        },
+        "payload": {
+          "$ref": "#/definitions/job"
+        }
+      },
+      "required": [
+        "schema_version",
+        "message_type",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "3"
+        },
+        "message_type": {
+          "const": "judge.job_result"
+        },
+        "payload": {
+          "$ref": "#/definitions/job_result"
+        }
+      },
+      "required": [
+        "schema_version",
+        "message_type",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "message_type",
+        "payload"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "3"
+        },
+        "message_type": {
+          "const": "judge.job_progress"
+        },
+        "payload": {
+          "$ref": "#/definitions/job_progress"
+        }
+      }
+    }
+  ]
 }

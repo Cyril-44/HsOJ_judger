@@ -81,7 +81,7 @@ func TestRedisLeasePreventsReclaimAndStopsWorkerAfterOwnershipIsLost(t *testing.
 			fixture := &objectFixture{}
 			source := fixture.entry(judge.FileSource, "42\n")
 			answer := fixture.entry(judge.FileAnswer, "42\n")
-			job := judge.Job{JobID: "lease-job", RunID: "lease-run", Attempt: 1, ProblemType: judge.ProblemOutputOnly, Storage: judge.StorageSpec{Kind: judge.StorageMinio, Endpoint: "fixture.test:9000", Bucket: "fixture"}, Files: []judge.FileEntry{source, answer}, Sources: []judge.SourceSpec{{Role: judge.RoleMain, FileID: source.ID}}, Tests: []judge.TestCase{{CaseID: "case", Answer: answer.ID}}}
+			job := judge.Job{JobID: "lease-job", RunID: "lease-run", Attempt: 1, ProblemType: judge.ProblemOutputOnly, Storage: judge.StorageSpec{Kind: judge.StorageMinio, Endpoint: "fixture.test:9000", Bucket: "fixture"}, Files: []judge.FileEntry{source, answer}, Sources: []judge.SourceSpec{}, Tests: []judge.TestCase{{CaseID: "case", Answer: answer.ID, Submission: source.ID}}}
 			payload, err := json.Marshal(job)
 			if err != nil {
 				t.Fatal(err)
@@ -103,6 +103,10 @@ func TestRedisLeasePreventsReclaimAndStopsWorkerAfterOwnershipIsLost(t *testing.
 			case <-delay.started:
 			case <-ctx.Done():
 				t.Fatal("worker did not start")
+			}
+			publishedBeforeTransfer, err := client.XLen(ctx, "security:results").Result()
+			if err != nil {
+				t.Fatal(err)
 			}
 			if lose {
 				if err := client.XClaim(ctx, &redis.XClaimArgs{Stream: queue, Group: group, Consumer: "second", MinIdle: 0, Messages: []string{message.ID}}).Err(); err != nil {
@@ -144,10 +148,10 @@ func TestRedisLeasePreventsReclaimAndStopsWorkerAfterOwnershipIsLost(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			if lose && (published != 0 || pending.Count != 1) {
+			if lose && (published != publishedBeforeTransfer || pending.Count != 1) {
 				t.Fatal("lost lease published or acknowledged a result")
 			}
-			if !lose && (published != 1 || pending.Count != 0) {
+			if !lose && (published != 4 || pending.Count != 0) {
 				t.Fatal("completed job lost its result or acknowledgement")
 			}
 		})
