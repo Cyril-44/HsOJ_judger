@@ -46,7 +46,7 @@ def verify():
     installed = dotenv("/etc/hsoj/judge.env")
     destination = Path("/var/lib/hsoj-maintenance/hardening-2026-10-14") / ("verification-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8])
     destination.mkdir(mode=0o700)
-    objects, expected, results = {}, {}, {}
+    objects, expected, results, modes = {}, {}, {}, {}
     os.umask(0o077)
 
     class Objects(BaseHTTPRequestHandler):
@@ -137,6 +137,16 @@ int main(int argc, char** argv) {
   if (ouf.readInt() != 42) quitf(_wa, "different answer");
   quitf(_ok, "private files readable under umask 0077");
 }'''
+            interactor_source = '''#include "testlib.h"
+#include <iostream>
+int main(int argc, char** argv) {
+  registerInteraction(argc, argv);
+  std::cout << "PING" << std::endl;
+  std::string reply;
+  if (!std::getline(std::cin, reply) || reply != "PING") quitf(_wa, "unexpected reply");
+  quitf(_ok, "private program directory accessible");
+}'''
+            cpp_echo = '#include <iostream>\nint main(){std::string s;std::getline(std::cin,s);std::cout<<s<<std::endl;}'
             fixtures = [
                 ("cpp", "accepted", cpp),
                 ("c", "accepted", '#include <stdio.h>\nint main(){long a,b;scanf("%ld%ld",&a,&b);printf("%ld\\n",a+b);}'),
@@ -151,6 +161,10 @@ int main(int argc, char** argv) {
                 ("python", "accepted", "a,b=map(int,open('input.in').read().split()); open('answer.out','w').write(str(a+b))", "testlib-file-io"),
                 ("", "accepted", "42\n", "testlib-output-only"),
                 ("python", "accepted", "print(42)", "testlib-empty"),
+                ("cpp", "accepted", cpp_echo, "interactive"),
+                ("python", "accepted", "import sys\nprint(sys.stdin.readline().strip(),flush=True)", "interactive"),
+                ("python", "wrong_answer", "input();print('NO',flush=True)", "interactive"),
+                ("cpp", "accepted", cpp_echo, "interactive-no-record"),
             ]
             for index, fixture in enumerate(fixtures):
                 language, verdict, source = fixture[:3]
@@ -163,6 +177,7 @@ int main(int argc, char** argv) {
                     files.append(dict(id=key, object_key=key, kind=kind, bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
                 identity = "installed-check-" + str(index)
                 expected[identity] = verdict
+                modes[identity] = mode
                 job = dict(job_id=identity, run_id=identity, attempt=1, problem_type="traditional", language=language,
                            storage=dict(kind="minio", endpoint=endpoint, bucket="fixture"), files=files,
                            sources=[dict(role="main", file_id=files[0]["id"])],
@@ -178,6 +193,13 @@ int main(int argc, char** argv) {
                 if mode == "testlib-output-only":
                     job.update(problem_type="output_only", sources=[])
                     job["tests"][0]["submission"] = files[0]["id"]
+                if mode.startswith("interactive"):
+                    key, data = str(uuid.uuid4()), interactor_source.encode()
+                    objects[key] = data
+                    files.append(dict(id=key, object_key=key, kind="interactor", bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
+                    job.update(problem_type="interactive")
+                    job["config"]["interactor"] = dict(file_id=key)
+                    job["tests"][0]["record_interaction"] = mode != "interactive-no-record"
                 redis("hsoj-api", "XADD", "oj:judge:jobs", "*", "schema_version", "3", "message_type", "judge.job", "payload", json.dumps(job))
             deadline = time.monotonic() + 90
             while len(results) != len(expected):
@@ -199,6 +221,14 @@ int main(int argc, char** argv) {
                 print(identity, actual, flush=True)
                 if actual != verdict:
                     raise RuntimeError("Unexpected fixture verdict: " + identity + " expected=" + verdict + " actual=" + actual)
+                mode = modes[identity]
+                if mode.startswith("interactive"):
+                    case = results[identity]["case_results"][0]
+                    if mode == "interactive-no-record":
+                        if case.get("output") or case.get("feed"):
+                            raise RuntimeError("Disabled interaction recording retained content")
+                    elif verdict == "accepted" and (case.get("output") != "PING\n" or case.get("feed") != "PING\n"):
+                        raise RuntimeError("Interaction output/feed were not captured")
             print("Installed worker: " + str(len(fixtures)) + " real-isolate verdicts, role-limited Redis delivery and job acknowledgement verified")
     finally:
         server.shutdown()

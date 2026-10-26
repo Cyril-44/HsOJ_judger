@@ -41,3 +41,9 @@ sudo python3 /home/cyril/HsOJ/judger/ci/deploy/verify_installed.py
 结果回归还验证超过 17MB 的完整结果通过 Redis 发布和往返解析、100 个测试点输出不受总预算截断、交互和通信阶段完整记录，以及取消仍能终止任务。
 
 提交答案回归验证跨测试点、跨 Subtask 的独立文件映射，普通比较、token 比较与 testlib SPJ 共用处理路径，SPJ 可读取输入及标准答案，以及缺少文件、文件类型错误和传统任务混入答案文件引用时的协议校验。
+
+交互权限回归：`JUDGE_SECURITY_REAL_ISOLATE=1 go test -race ./internal/executor -run '^TestRealIsolateInteractivePrivateUmask$' -v`。
+在子进程使用生产 `UMask=0077` 和真实 isolate UID，验证 C++/Python 可经过嵌套程序目录、
+正确/错误回复、双向捕获和关闭记录。使用 box 980–995，不读取业务任务或文件。
+部署后的专用用户检查同步增加四个交互案例，共 17 个；背景见
+[`docs/interactive-permissions.md`](../docs/interactive-permissions.md)。

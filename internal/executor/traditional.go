@@ -317,6 +317,12 @@ func stageProgram(build *compiler.FileBuild, caseDir string) (string, []string, 
 	if err := os.MkdirAll(programDir, 0755); err != nil {
 		return "", nil, err
 	}
+	// UMask=0077 otherwise leaves this nested directory at 0700. The
+	// sandbox changes the mounted root's mode, but its distinct UID must
+	// also be able to traverse the program directory below that root.
+	if err := os.Chmod(programDir, 0755); err != nil {
+		return "", nil, err
+	}
 	if build.Executable != "" {
 		destination := filepath.Join(programDir, "program")
 		if err := copyBinary(build.Executable, destination); err != nil {
