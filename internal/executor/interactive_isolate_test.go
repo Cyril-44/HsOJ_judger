@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -42,18 +43,31 @@ func TestRealIsolateInteractivePrivateUmask(t *testing.T) {
 		name, language, source string
 		want                   judge.Verdict
 		record                 bool
+		checker                bool
 	}{
-		{"cpp", "cpp", "#include <iostream>\nint main(){std::string s;std::getline(std::cin,s);std::cout<<s<<std::endl;}", judge.VerdictAccepted, true},
-		{"python", "python", "import sys\nprint(sys.stdin.readline().strip(),flush=True)\n", judge.VerdictAccepted, true},
-		{"wrong reply", "cpp", "#include <iostream>\nint main(){std::string s;std::getline(std::cin,s);std::cout<<\"NO\"<<std::endl;}", judge.VerdictWrongAnswer, true},
-		{"record disabled", "python", "import sys\nprint(sys.stdin.readline().strip(),flush=True)\n", judge.VerdictAccepted, false},
+		{"cpp", "cpp", "#include <iostream>\nint main(){std::string s;std::getline(std::cin,s);std::cout<<s<<std::endl;}", judge.VerdictAccepted, true, false},
+		{"python", "python", "import sys\nprint(sys.stdin.readline().strip(),flush=True)\n", judge.VerdictAccepted, true, false},
+		{"wrong reply", "cpp", "#include <iostream>\nint main(){std::string s;std::getline(std::cin,s);std::cout<<\"NO\"<<std::endl;}", judge.VerdictWrongAnswer, true, false},
+		{"record disabled", "python", "import sys\nprint(sys.stdin.readline().strip(),flush=True)\n", judge.VerdictAccepted, false, false}, {"checker accepts", "python", "import sys\nprint(sys.stdin.readline().strip(),flush=True)\n", judge.VerdictAccepted, true, true},
+		{"checker rejects", "python", "import sys\nprint(sys.stdin.readline().strip(),flush=True)\n", judge.VerdictWrongAnswer, true, true},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			b := newJobBuilder(judge.ProblemInteractive, fixture.language)
 			b.source([]byte(fixture.source))
 			b.testCase("ping", "GO\n", "")
 			b.job.Tests[0].RecordInteraction = &fixture.record
-			b.job.Config.Interactor = &judge.FileRef{FileID: b.addFile(judge.FileInteractor, []byte(pingInteractorSource()))}
+			interactor := pingInteractorSource()
+			if fixture.checker {
+				interactor = strings.Replace(interactor, `quitf(_ok, "echo received");`, `tout << std::string(4096, 'x') << " 42\n"; tout.flush(); quitf(_ok, "exchange complete");`, 1)
+				b.job.Config.Checker = &judge.CheckerConfig{Kind: judge.CheckerTestlib, Source: &judge.FileRef{FileID: b.addFile(judge.FileChecker, []byte(`#include "testlib.h"
+int main(int argc,char**argv){registerTestlibCmd(argc,argv);ouf.readToken();int n=ouf.readInt();int expected=ans.readInt();if(n!=expected)quitf(_wa,"result differs");quitf(_ok,"full result checked");}`))}}
+				answer := "42"
+				if fixture.name == "checker rejects" {
+					answer = "43"
+				}
+				b.job.Tests[0].Answer = b.addFile(judge.FileAnswer, []byte(answer))
+			}
+			b.job.Config.Interactor = &judge.FileRef{FileID: b.addFile(judge.FileInteractor, []byte(interactor))}
 			b.job.Limits = judge.Limits{CPUMs: 1000, WallMs: 4000, MemoryBytes: 256 << 20, OutputBytes: 1 << 20, Processes: 32}
 			request := testRequest(t, b.job2(), b.store)
 			request.Runner = runner

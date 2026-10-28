@@ -47,3 +47,9 @@ sudo python3 /home/cyril/HsOJ/judger/ci/deploy/verify_installed.py
 正确/错误回复、双向捕获和关闭记录。使用 box 980–995，不读取业务任务或文件。
 部署后的专用用户检查同步增加四个交互案例，共 17 个；背景见
 [`docs/interactive-permissions.md`](../docs/interactive-permissions.md)。
+
+交互题提供 checker 时，先完成交互，再对交互器写入 argv[2] 的完整结果文件运行
+特殊比较器；未提供时继续使用 interactor 的判定。checker 每个任务只编译一次。
+`TestInteractiveOptionalCheckerUsesCompleteInteractorResult` 验证超出预览大小的结果，
+真实 isolate/UMask=0077 回归增加 checker 接受与拒绝两个案例。两者均使用本地
+fixture 的代码和文件，不访问业务数据。

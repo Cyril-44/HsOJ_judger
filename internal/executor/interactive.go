@@ -50,10 +50,20 @@ func (InteractiveExecutor) Execute(ctx context.Context, request Request) judge.J
 	}
 	defer interactorBuild.Cleanup()
 
+	var plan *checkerPlan
+	if job.Config.Checker != nil {
+		plan, err = prepareChecker(ctx, request)
+		if err != nil {
+			return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, err.Error()), start, time.Now())
+		}
+		if plan.build != nil {
+			defer plan.build.Cleanup()
+		}
+	}
 	results := runCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
 		return runInteractiveCase(ctx, request, index, func(dir string) (string, []string, error) {
 			return stageProgramIn(userBuild, dir)
-		}, interactorBuild.Executable)
+		}, interactorBuild.Executable, plan)
 	})
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }
@@ -84,7 +94,7 @@ func languageDefinition(request Request, language string) (compiler.Language, bo
 // runInteractiveCase runs the testlib interactor against the user program:
 // argv = [input, interactor-output, answer]; the interactor's stdout feeds the user's stdin and
 // the user's stdout feeds the interactor's stdin.
-func runInteractiveCase(ctx context.Context, request Request, index int, stage programFactory, interactorPath string) judge.CaseResult {
+func runInteractiveCase(ctx context.Context, request Request, index int, stage programFactory, interactorPath string, plans ...*checkerPlan) judge.CaseResult {
 	job := request.Job
 	test := job.Tests[index]
 	base := caseResult(job, index, test, judge.VerdictSystemError, 0)
@@ -190,7 +200,38 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 	base.Stderr = boundedFileMessage(userStderr, 4096)
 	base.Output, base.OutputTruncated = outputCapture.text()
 	base.Feed, base.FeedTruncated = feedCapture.text()
-	finish := func() judge.CaseResult { return base }
+	finish := func() judge.CaseResult {
+		// The interactor writes the complete result to argv[2]. A separate
+		// checker may validate this file after a successful protocol exchange.
+		// It never compares a preview or the bounded transcript.
+		if base.Verdict != judge.VerdictAccepted || len(plans) == 0 || plans[0] == nil {
+			return base
+		}
+		plan := plans[0]
+		executable := plan.executable
+		if executable != "" {
+			executable = filepath.Join(caseDir, "checker-program")
+			if err := copyBinary(plan.executable, executable); err != nil {
+				base.Verdict, base.Message = judge.VerdictSystemError, "prepare checker program failed"
+				return base
+			}
+		}
+		outcome := (checker.Evaluator{Config: plan.config, Runner: request.Runner}).Check(ctx, checker.FileRequest{
+			InputPath: input, AnswerPath: answer, ActualPath: interactorArgs[1], WorkDir: caseDir,
+			CPU: lease.CPU, HasCPU: true, PrivateDir: caseDir, ExecutablePath: executable, Limits: effective,
+		})
+		base.CheckerMessage = outcome.Message
+		if outcome.Fatal {
+			base.Verdict, base.Message = judge.VerdictSystemError, outcome.Message
+			base.Score = 0
+		} else if !outcome.Accepted {
+			base.Verdict = judge.VerdictWrongAnswer
+			base.Score = 0
+		} else {
+			base.Score = clampScore(outcome.Score)
+		}
+		return base
+	}
 
 	// A non-zero submission status is a contestant runtime verdict; otherwise
 	// the trusted interactor decides acceptance with testlib exit codes.

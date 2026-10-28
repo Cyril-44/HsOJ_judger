@@ -119,3 +119,22 @@ func TestCommunicationSingleSource(t *testing.T) {
 		t.Fatalf("result=%+v case=%+v", got, got.CaseResults[0])
 	}
 }
+
+func TestInteractiveOptionalCheckerUsesCompleteInteractorResult(t *testing.T) {
+	interactor := strings.Replace(pingInteractorSource(), `quitf(_ok, "echo received");`, `tout << std::string(4096, 'x') << " 42\n"; tout.flush(); quitf(_ok, "exchange complete");`, 1)
+	checkerSource := `#include "testlib.h"
+int main(int argc,char**argv){registerTestlibCmd(argc,argv);ouf.readToken();int actual=ouf.readInt();int expected=ans.readInt();if(actual!=expected)quitf(_wa,"result differs");quitf(_ok,"full result checked");}`
+	b := newJobBuilder(judge.ProblemInteractive, "python")
+	b.source([]byte("import sys\nsys.stdout.write(sys.stdin.readline())\n"))
+	b.testCase("accepted", "", "42\n")
+	b.testCase("wrong", "", "43\n")
+	b.job.Config.Interactor = &judge.FileRef{FileID: b.addFile(judge.FileInteractor, []byte(interactor))}
+	b.job.Config.Checker = &judge.CheckerConfig{Kind: judge.CheckerTestlib, Source: &judge.FileRef{FileID: b.addFile(judge.FileChecker, []byte(checkerSource))}}
+	got := runRequest(t, b.job2(), b.store)
+	if got.CaseResults[0].Verdict != judge.VerdictAccepted || got.CaseResults[1].Verdict != judge.VerdictWrongAnswer {
+		t.Fatalf("cases=%+v", got.CaseResults)
+	}
+	if got.CaseResults[0].CheckerMessage != "ok full result checked" {
+		t.Fatalf("checker output=%q", got.CaseResults[0].CheckerMessage)
+	}
+}
