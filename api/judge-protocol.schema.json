@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://hsoj.local/api/judge-protocol.schema.json",
   "title": "HsOJ judge transport protocol v3",
-  "description": "Redis Stream message contract between the API and the external judge worker. XADD fields: schema_version=3, message_type (judge.job | judge.job_progress | judge.job_result), payload (the domain object itself as JSON — never a nested envelope; the worker parses payloads with DisallowUnknownFields and rejects unknown fields). v3 replaces the /tmp bootstrap-directory transfer with an object-store exchange: the job carries a file table (uuid + object key + sha256/bytes) plus a storage endpoint pointer, and the worker downloads the bytes itself using its own MinIO credentials. Progress shares the result stream: compiling, case_started and case_finished. It carries identity and bounded metrics only; terminal results remain authoritative.",
+  "description": "Redis Stream message contract between the API and the external judge worker. XADD fields: schema_version=3, message_type (judge.job | judge.job_progress | judge.job_result), payload (the domain object itself as JSON — never a nested envelope; the worker parses payloads with DisallowUnknownFields and rejects unknown fields). v3 replaces the /tmp bootstrap-directory transfer with an object-store exchange: the job carries a file table (uuid + object key + sha256/bytes) plus a storage endpoint pointer, and the worker downloads the bytes itself using its own MinIO credentials. Progress shares the result stream: compiling, compiled, case_started and case_finished. It carries identity and bounded metrics only; terminal results remain authoritative.",
   "definitions": {
     "safe_id": {
       "type": "string",
@@ -792,6 +792,7 @@
         "phase": {
           "enum": [
             "compiling",
+            "compiled",
             "case_started",
             "case_finished"
           ]
@@ -805,7 +806,7 @@
           "if": {
             "properties": {
               "phase": {
-                "const": "compiling"
+                "enum": ["compiling", "compiled"]
               }
             }
           },

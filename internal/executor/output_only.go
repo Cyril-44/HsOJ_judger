@@ -18,6 +18,7 @@ func (OutputOnlyExecutor) Kind() string { return judge.ProblemOutputOnly }
 func (OutputOnlyExecutor) Execute(ctx context.Context, request Request) judge.JobResult {
 	start := time.Now()
 	job := request.Job
+	request.report(judge.ProgressCompiled, -1, nil)
 	results := make([]judge.CaseResult, len(job.Tests))
 	plan, err := prepareChecker(ctx, request)
 	if err != nil {

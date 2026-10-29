@@ -84,6 +84,7 @@ func (CommunicationExecutor) Execute(ctx context.Context, request Request) judge
 	default:
 		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, "unsupported communication mode"), start, time.Now())
 	}
+	request.report(judge.ProgressCompiled, -1, nil)
 	results := runCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
 		if job.Config.Communication.Mode == judge.CommunicationSingleSource {
 			return runInteractiveCase(ctx, request, index, stages[judge.RoleMain], interactorBuild.Executable)

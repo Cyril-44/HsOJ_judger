@@ -151,7 +151,7 @@ func TestRedisLeasePreventsReclaimAndStopsWorkerAfterOwnershipIsLost(t *testing.
 			if lose && (published != publishedBeforeTransfer || pending.Count != 1) {
 				t.Fatal("lost lease published or acknowledged a result")
 			}
-			if !lose && (published != 4 || pending.Count != 0) {
+			if !lose && (published != 5 || pending.Count != 0) {
 				t.Fatal("completed job lost its result or acknowledgement")
 			}
 		})

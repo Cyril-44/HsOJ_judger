@@ -53,3 +53,5 @@ sudo python3 /home/cyril/HsOJ/judger/ci/deploy/verify_installed.py
 `TestInteractiveOptionalCheckerUsesCompleteInteractorResult` 验证超出预览大小的结果，
 真实 isolate/UMask=0077 回归增加 checker 接受与拒绝两个案例。两者均使用本地
 fixture 的代码和文件，不访问业务数据。
+
+编译成功通过独立 `compiled` 进度通知，发生在选手源码编译结束之后、测试点排队之前；不依赖第一个测试点启动或最终评测包。与 API 的协议文件同步维护。

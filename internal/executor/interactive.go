@@ -36,6 +36,7 @@ func (InteractiveExecutor) Execute(ctx context.Context, request Request) judge.J
 		return compileTerminal(job, outcome, start)
 	}
 	defer userBuild.Cleanup()
+	request.report(judge.ProgressCompiled, -1, nil)
 
 	interactorEntry, err := request.Files.Entry(job.Config.Interactor.FileID, judge.FileInteractor)
 	if err != nil {

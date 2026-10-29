@@ -8,6 +8,7 @@ import (
 const MessageTypeJobProgress = "judge.job_progress"
 const (
 	ProgressCompiling    = "compiling"
+	ProgressCompiled     = "compiled"
 	ProgressCaseStarted  = "case_started"
 	ProgressCaseFinished = "case_finished"
 )
@@ -37,9 +38,9 @@ func (p JobProgress) Validate() error {
 	if !safeIDPattern.MatchString(p.JobID) || !safeIDPattern.MatchString(p.RunID) || p.Attempt < 1 {
 		return errors.New("invalid progress identity")
 	}
-	if p.Phase == ProgressCompiling {
+	if p.Phase == ProgressCompiling || p.Phase == ProgressCompiled {
 		if p.Case != nil {
-			return errors.New("compiling progress cannot carry a case")
+			return errors.New("compilation progress cannot carry a case")
 		}
 		return nil
 	}

@@ -206,7 +206,10 @@ int main(int argc, char** argv) {
                 if worker.poll() is not None:
                     raise RuntimeError("Installed fixture worker stopped; see private verification logs")
                 for _, fields in redis("hsoj-admin", "XRANGE", "oj:judge:results", "-", "+"):
-                    item = json.loads(dict(zip(fields[::2], fields[1::2]))["payload"])
+                    envelope = dict(zip(fields[::2], fields[1::2]))
+                    if envelope.get("message_type") != "judge.job_result":
+                        continue
+                    item = json.loads(envelope["payload"])
                     results[item["job_id"]] = item
                 if time.monotonic() > deadline:
                     raise RuntimeError("Timed out waiting for fixture results")

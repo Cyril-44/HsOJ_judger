@@ -43,6 +43,7 @@ func (TraditionalExecutor) Execute(ctx context.Context, request Request) judge.J
 		return compileTerminal(job, outcome, start)
 	}
 	defer build.Cleanup()
+	request.report(judge.ProgressCompiled, -1, nil)
 
 	checkerPlan, err := prepareChecker(ctx, request)
 	if err != nil {

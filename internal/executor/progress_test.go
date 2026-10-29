@@ -228,7 +228,7 @@ func TestTraditionalParallelExecutionKeepsOutputsCPUsAndLiveTimingSeparate(t *te
 			t.Fatal("live timing differs from the final result")
 		}
 	}
-	if len(live) != 4 || request.Allocator.Available() != 2 {
+	if len(live) != 5 || live[0].Phase != judge.ProgressCompiled || request.Allocator.Available() != 2 {
 		t.Fatal("live events or CPU leases were lost")
 	}
 }
