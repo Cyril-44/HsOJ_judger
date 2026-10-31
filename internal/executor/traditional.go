@@ -116,6 +116,11 @@ func compileAssembled(ctx context.Context, request Request, language string, def
 // LanguageVersion/LanguageOptions are applied here so traditional,
 // interactive, and communication submissions all honor them.
 func compileFromPath(ctx context.Context, request Request, language string, definition compiler.Language, sourcePath, sourceSHA string, includes map[string]string, cacheKey, workspaceName string) (*compiler.FileBuild, compiler.FileResult) {
+	var err error
+	definition, err = definition.ForVersion(request.Job.LanguageVersion)
+	if err != nil {
+		return nil, compiler.FileResult{Failure: compiler.FailureConfiguration, Message: err.Error()}
+	}
 	definition = applyLanguageConfig(language, definition, request.Job)
 	workspace := filepath.Join(request.WorkRoot, workspaceName)
 	if err := os.MkdirAll(workspace, 0700); err != nil {
@@ -206,12 +211,10 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	}
 	defer lease.Release()
 	limits := caseLimits(job, test)
+	args, env, runtimeLimits := contestantRuntime(job.Language, limits, args)
 	command := sandbox.Command{
 		Program: program, Args: args, Dir: runDir,
-		Limits: sandbox.Limits{
-			Wall: limits.Wall(), CPU: limits.CPU(), MemoryBytes: limits.Memory(),
-			OutputBytes: limits.Output(), Processes: limits.ProcessCount(),
-		},
+		Limits: runtimeLimits, Env: env,
 		StdinPath: input, StdoutPath: actual, StderrPath: filepath.Join(runDir, "stderr"),
 		CPU: lease.CPU, HasCPU: true,
 		Mounts: []sandbox.Mount{{Host: filepath.Join(caseDir, "program"), Container: filepath.Join(caseDir, "program"), ReadOnly: true}},
@@ -324,20 +327,27 @@ func stageProgram(build *compiler.FileBuild, caseDir string) (string, []string, 
 	if err := os.Chmod(programDir, 0755); err != nil {
 		return "", nil, err
 	}
-	if build.Executable != "" {
+	binary := build.Executable
+	if binary != "" {
 		destination := filepath.Join(programDir, "program")
-		if err := copyBinary(build.Executable, destination); err != nil {
+		if err := copyBinary(binary, destination); err != nil {
 			return "", nil, err
 		}
-		return destination, nil, nil
+		binary = destination
 	}
 	if len(build.Run) == 0 {
 		return "", nil, errors.New("empty run command")
 	}
 	program := build.Run[0]
+	if program == build.Executable {
+		program = binary
+	}
 	args := make([]string, len(build.Run)-1)
 	source := filepath.Join(programDir, "submission")
 	for i, arg := range build.Run[1:] {
+		if arg == build.Executable && binary != "" {
+			arg = binary
+		}
 		if arg == build.SourcePath {
 			if err := copyFileSimple(build.SourcePath, source); err != nil {
 				return "", nil, err

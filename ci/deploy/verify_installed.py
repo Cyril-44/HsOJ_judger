@@ -37,12 +37,12 @@ def stop_child(process):
             process.wait(timeout=5)
 
 
-def verify():
+def verify(release_path="/opt/hsoj-judge/current"):
     if os.geteuid() != 0:
         raise SystemExit("Run explicitly with sudo on an installed judge host")
     account = pwd.getpwnam("hsoj-judge")
     isolate_group = grp.getgrnam("isolate").gr_gid
-    release = Path("/opt/hsoj-judge/current").resolve(strict=True)
+    release = Path(release_path).resolve(strict=True)
     installed = dotenv("/etc/hsoj/judge.env")
     destination = Path("/var/lib/hsoj-maintenance/hardening-2026-10-14") / ("verification-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8])
     destination.mkdir(mode=0o700)
@@ -118,7 +118,7 @@ def verify():
             redis("hsoj-api", "XGROUP", "CREATE", "oj:judge:results", "backend-results", "0-0", "MKSTREAM")
             endpoint = "127.0.0.1:" + str(server.server_port)
             env = clean | {key: installed[key] for key in ("JUDGE_CPUS", "JUDGE_LANGUAGES", "JUDGE_TESTLIB_DIR")}
-            env.update(REDIS_URL="unix://hsoj-judge:" + password + "@" + str(socket),
+            env.update(JUDGE_LANGUAGES=str(release / "configs/languages/languages.json"), JUDGE_TESTLIB_DIR=str(release / "assets/testlib"), REDIS_URL="unix://hsoj-judge:" + password + "@" + str(socket),
                        JUDGE_S3_ENDPOINT=endpoint, JUDGE_S3_BUCKET="fixture", JUDGE_S3_USE_SSL="false",
                        JUDGE_S3_ACCESS_KEY="local-fixture-user", JUDGE_S3_SECRET_KEY="local-fixture-secret",
                        JUDGE_WORK_ROOT=str(root / "jobs"), JUDGE_COMPILE_CACHE=str(root / "cache"),
@@ -166,9 +166,37 @@ int main(int argc, char** argv) {
                 ("python", "wrong_answer", "input();print('NO',flush=True)", "interactive"),
                 ("cpp", "accepted", cpp_echo, "interactive-no-record"),
             ]
+            # Every advertised selection must compile and run under its actual
+            # toolchain. Java also verifies packaging of additional class files.
+            matrix = []
+            for version, standard in (("11", 201103), ("14", 201402), ("17", 201703), ("20", 202002), ("23", 202302)):
+                source = '#include <cstdio>\nstatic_assert(__cplusplus == ' + str(standard) + 'L, "wrong language standard");\nint main(){puts("42");}'
+                matrix.append(("cpp", "accepted", source, "default", version))
+            for version in ("8", "11", "17", "21", "25"):
+                actual_version = "1.8" if version == "8" else version
+                source = 'class Helper { static int answer(){java.util.Scanner s=new java.util.Scanner(System.in);return s.nextInt()+s.nextInt();} }\npublic class Main { public static void main(String[] args) { if (!System.getProperty("java.specification.version").equals("' + actual_version + '")) throw new RuntimeException("wrong JVM"); System.out.println(Helper.answer()); } }'
+                matrix.append(("java", "accepted", source, "default", version))
+            matrix.extend([
+                ("pascal", "accepted", "program Main; var a,b:longint; begin readln(a,b); writeln(a+b); end.", "default", "fpc"),
+                ("python", "accepted", "import sys; assert sys.version_info.major == 3; print(42)", "default", "3"),
+                ("go", "accepted", 'package main\nimport ("fmt"; "os"; "syscall")\nfunc main(){f,e:=os.Create("lock"); if e!=nil {panic(e)}; if syscall.Flock(int(f.Fd()),syscall.LOCK_EX|syscall.LOCK_NB)!=syscall.ENOSYS {panic("runtime file locks enabled")}; var a,b int;fmt.Scan(&a,&b);fmt.Println(a+b)}', "default", ""),
+                ("c", "accepted", '#include <stdio.h>\nint main(){puts("42");}', "default", ""),
+                # Repeated Java source exercises the packaged artifact cache.
+                matrix[-1],
+                ("java", "accepted", 'public class Main { public static void main(String[] a){System.out.println(new java.util.Scanner(System.in).nextLine());} }', "interactive", "17"),
+                ("go", "accepted", 'package main\nimport("fmt";"bufio";"os")\nfunc main(){s,_:=bufio.NewReader(os.Stdin).ReadString(10);fmt.Print(s)}', "interactive", ""),
+                ("pascal", "accepted", 'program Main; var s:ansistring; begin readln(s); writeln(s); end.', "interactive", "fpc"),
+                ("java", "compile_error", "this is invalid Java", "default", "17"),
+                ("go", "compile_error", "this is invalid Go", "default", ""),
+                ("pascal", "compile_error", "this is invalid Pascal", "default", "fpc"),
+                ("java", "time_limit", "public class Main { public static void main(String[] a){ while(true){} } }", "default", "17"),
+                ("go", "time_limit", "package main\nfunc main(){for{}}", "default", ""),
+            ])
+            fixtures.extend(matrix)
             for index, fixture in enumerate(fixtures):
                 language, verdict, source = fixture[:3]
-                mode = fixture[3] if len(fixture) == 4 else "default"
+                mode = fixture[3] if len(fixture) >= 4 else "default"
+                version = fixture[4] if len(fixture) >= 5 else ""
                 files = []
                 for kind, content in (("source", source), ("input", "" if mode == "testlib-empty" else "19 23\n"),
                                       ("answer", "" if mode == "testlib-empty" else "42\n")):
@@ -178,7 +206,9 @@ int main(int argc, char** argv) {
                 identity = "installed-check-" + str(index)
                 expected[identity] = verdict
                 modes[identity] = mode
-                job = dict(job_id=identity, run_id=identity, attempt=1, problem_type="traditional", language=language,
+                expected_label = language + ("/" + version if version else "")
+                print("queued", identity, expected_label, verdict, flush=True)
+                job = dict(job_id=identity, run_id=identity, attempt=1, problem_type="traditional", language=language, language_version=version,
                            storage=dict(kind="minio", endpoint=endpoint, bucket="fixture"), files=files,
                            sources=[dict(role="main", file_id=files[0]["id"])],
                            tests=[dict(case_id="sum", input=files[1]["id"], answer=files[2]["id"])],
@@ -201,7 +231,7 @@ int main(int argc, char** argv) {
                     job["config"]["interactor"] = dict(file_id=key)
                     job["tests"][0]["record_interaction"] = mode != "interactive-no-record"
                 redis("hsoj-api", "XADD", "oj:judge:jobs", "*", "schema_version", "3", "message_type", "judge.job", "payload", json.dumps(job))
-            deadline = time.monotonic() + 90
+            deadline = time.monotonic() + 300
             while len(results) != len(expected):
                 if worker.poll() is not None:
                     raise RuntimeError("Installed fixture worker stopped; see private verification logs")
@@ -241,4 +271,7 @@ int main(int argc, char** argv) {
 
 
 if __name__ == "__main__":
-    verify()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--release", default="/opt/hsoj-judge/current", help="Candidate or installed release with binary, language config and testlib")
+    verify(parser.parse_args().release)

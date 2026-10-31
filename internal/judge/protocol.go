@@ -285,8 +285,8 @@ type Job struct {
 	ProblemID    string `json:"problem_id,omitempty"`
 	ProblemType  string `json:"problem_type"`
 	Language     string `json:"language,omitempty"`
-	// LanguageVersion selects compiler std variants where supported
-	// (cpp: 11|14|17|20|23, c: 11|17). Applies to every compiled problem type.
+	// LanguageVersion selects a catalog standard/toolchain: C++ 11/14/17/20/23,
+	// C 11/17, Java 8/11/17/21/25, Python 3, or Pascal fpc.
 	LanguageVersion string `json:"language_version,omitempty"`
 	// LanguageOptions carries problem-pinned extra compiler flags (<=256
 	// chars, server-validated charset). The worker splits on whitespace and
@@ -793,8 +793,7 @@ func validateDigest(value string) error {
 
 func safeID(id string) bool { return safeIDPattern.MatchString(id) }
 
-// validLanguageVersion checks the std selector per language family. Languages
-// without compilation or without versioned stds accept no value.
+// validLanguageVersion checks the catalog selector, including runtime versions.
 func validLanguageVersion(language, version string) bool {
 	switch language {
 	case "cpp":
@@ -807,6 +806,15 @@ func validLanguageVersion(language, version string) bool {
 		case "11", "17":
 			return true
 		}
+	case "java":
+		switch version {
+		case "8", "11", "17", "21", "25":
+			return true
+		}
+	case "pascal":
+		return version == "fpc"
+	case "python":
+		return version == "3"
 	}
 	return false
 }

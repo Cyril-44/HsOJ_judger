@@ -444,6 +444,7 @@
           "description": "Problem-pinned compile flags; the worker appends them split on whitespace to its compile argv."
         },
         "language_version": {
+          "description": "Catalog standard/toolchain: cpp 11/14/17/20/23, c 11/17, java 8/11/17/21/25, python 3, pascal fpc; omitted for Go.",
           "type": "string",
           "maxLength": 64
         }

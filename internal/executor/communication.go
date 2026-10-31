@@ -198,7 +198,6 @@ func runCommunicationCase(ctx context.Context, request Request, index int, stage
 	}
 	defer lease.Release()
 	effective := caseLimits(job, test)
-	limits := sandbox.Limits{Wall: effective.Wall(), CPU: effective.CPU(), MemoryBytes: effective.Memory(), OutputBytes: effective.Output(), Processes: effective.ProcessCount()}
 	specs := make([]sandbox.ProcessSpec, 0, 3)
 	for _, role := range []string{judge.RoleMain, judge.RolePartner} {
 		userDir := filepath.Join(dir, role)
@@ -211,8 +210,9 @@ func runCommunicationCase(ctx context.Context, request Request, index int, stage
 			base.Message = "prepare participant failed"
 			return base
 		}
+		arguments, env, limits := contestantRuntime(job.Language, effective, arguments)
 		spec := sandbox.ProcessSpec{Name: role, Stdin: judgeToA.reader, Stdout: captureA.writer(), Command: sandbox.Command{
-			Program: executable, Args: arguments, Dir: userDir, Limits: limits,
+			Program: executable, Args: arguments, Dir: userDir, Limits: limits, Env: env,
 			StderrPath: filepath.Join(dir, role+".stderr"), Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
 			Mounts: []sandbox.Mount{{Host: userDir, Container: userDir, ReadOnly: true}},
 		}}

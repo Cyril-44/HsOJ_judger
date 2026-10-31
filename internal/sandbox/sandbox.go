@@ -32,20 +32,22 @@ type Mount struct {
 // Command is intentionally argument-array based. Job/object contents and paths
 // supplied by users are never interpolated into a shell.
 type Command struct {
-	Program    string
-	Args       []string
-	Dir        string
-	Env        []string
-	Stdin      []byte
-	StdinPath  string
-	StdinFile  *os.File
-	StdoutPath string
-	StdoutFile *os.File
-	StderrPath string
-	Limits     Limits
-	CPU        int
-	HasCPU     bool
-	Mounts     []Mount
+	// CompileFileLocks is reserved for the Go toolchain, never job options.
+	CompileFileLocks bool
+	Program          string
+	Args             []string
+	Dir              string
+	Env              []string
+	Stdin            []byte
+	StdinPath        string
+	StdinFile        *os.File
+	StdoutPath       string
+	StdoutFile       *os.File
+	StderrPath       string
+	Limits           Limits
+	CPU              int
+	HasCPU           bool
+	Mounts           []Mount
 }
 
 type Result struct {
@@ -564,6 +566,15 @@ func (r *IsolateRunner) Run(ctx context.Context, c Command) Result {
 		"--cg-mem=" + strconv.FormatInt(memoryLimit(c)>>10, 10),
 		"--mem=" + strconv.FormatInt(addressSpaceLimit(c)>>10, 10),
 	}
+	if c.CompileFileLocks {
+		// Preserve every default restriction except inode locks (flag 4).
+		args = append(args, "--syscalls=65531")
+	}
+	for _, directory := range javaConfigurationDirs(c.Program) {
+		// Debian JDK configuration symlinks point outside /usr. Expose only
+		// this public toolchain configuration, read-only; never all of /etc.
+		args = append(args, "--dir="+directory+"="+directory)
+	}
 	if c.Limits.Wall > 0 {
 		args = append(args, "--wall-time="+seconds(c.Limits.Wall))
 	}
@@ -746,8 +757,9 @@ func isolateProgram(c Command, mounts []Mount, workspace string) (string, []stri
 	}
 	args := make([]string, 0, len(c.Args))
 	for _, arg := range c.Args {
-		if workspace != "" && strings.HasPrefix(arg, workspace+string(os.PathSeparator)) {
-			arg = "/oj/" + strings.TrimPrefix(arg, workspace+string(os.PathSeparator))
+		if workspace != "" {
+			// Compilers also accept joined path flags such as fpc -o/path.
+			arg = strings.ReplaceAll(arg, workspace+string(os.PathSeparator), "/oj/")
 		}
 		if mapped, ok := mapMountPath(arg, mounts); ok {
 			arg = mapped
@@ -780,6 +792,16 @@ func mapMountPath(path string, mounts []Mount) (string, bool) {
 func isSystemProgram(path string) bool {
 	return strings.HasPrefix(path, "/usr/bin/") || strings.HasPrefix(path, "/usr/local/bin/") ||
 		strings.HasPrefix(path, "/bin/") || strings.HasPrefix(path, "/usr/lib/")
+}
+
+func javaConfigurationDirs(program string) []string {
+	for _, version := range []string{"8", "11", "17", "21", "25"} {
+		prefix := "/usr/lib/jvm/java-" + version + "-openjdk-amd64/bin/"
+		if program == prefix+"java" || program == prefix+"javac" || program == prefix+"jar" {
+			return []string{"/etc/java-" + version + "-openjdk"}
+		}
+	}
+	return nil
 }
 
 func seconds(duration time.Duration) string {

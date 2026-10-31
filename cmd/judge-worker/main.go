@@ -269,8 +269,12 @@ func languageDefinitions() (map[string]compiler.Language, error) {
 		if len(definition.Run) == 0 {
 			return nil, fmt.Errorf("language %q has no run command", name)
 		}
-		if len(definition.Compile) > 0 && !hasPlaceholders(definition.Compile, "source", "output") {
-			return nil, fmt.Errorf("language %q compile command must use {source} and {output}", name)
+		buildCommands := append(append([]string{}, definition.Compile...), definition.Package...)
+		if len(definition.Compile) > 0 && (!hasPlaceholders(definition.Compile, "source") || !hasPlaceholders(buildCommands, "output")) {
+			return nil, fmt.Errorf("language %q build commands must use {source} and {output}", name)
+		}
+		if definition.SourceName != "" && (filepath.Base(definition.SourceName) != definition.SourceName || definition.SourceName == "." || strings.ContainsAny(definition.SourceName, `/\\`)) {
+			return nil, fmt.Errorf("language %q has an invalid source filename", name)
 		}
 		runPlaceholder := "binary"
 		if len(definition.Compile) == 0 {
@@ -279,24 +283,23 @@ func languageDefinitions() (map[string]compiler.Language, error) {
 		if !hasPlaceholders(definition.Run, runPlaceholder) {
 			return nil, fmt.Errorf("language %q run command must use {%s}", name, runPlaceholder)
 		}
-		lang := compiler.Language{
-			Name: definition.Name, Extension: extension,
-			Compile: definition.Compile, Run: definition.Run,
-			Interpreted: len(definition.Compile) == 0,
-		}
-		if len(lang.Compile) > 0 {
-			absolute, err := absoluteProgram(lang.Compile[0])
+		lang := compiler.FromDefinition(definition)
+		versions := append([]string{""}, lang.Versions...)
+		for _, version := range versions {
+			resolved, err := lang.ForVersion(version)
 			if err != nil {
 				return nil, err
 			}
-			lang.Compile = append([]string{absolute}, lang.Compile[1:]...)
-		}
-		if lang.Interpreted {
-			absolute, err := absoluteProgram(lang.Run[0])
-			if err != nil {
-				return nil, err
+			for _, command := range [][]string{resolved.Compile, resolved.Package, resolved.Run} {
+				if len(command) > 0 && command[0] != "{binary}" {
+					if !filepath.IsAbs(command[0]) {
+						return nil, fmt.Errorf("language %q requires absolute tool paths", name)
+					}
+					if _, err := absoluteProgram(command[0]); err != nil {
+						return nil, err
+					}
+				}
 			}
-			lang.Run = append([]string{absolute}, lang.Run[1:]...)
 		}
 		result[name] = lang
 	}

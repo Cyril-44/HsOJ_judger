@@ -648,8 +648,8 @@ func (a *auditor) compileTimeAttacks(ctx context.Context) {
 }
 
 // interpretedAndJvmAttacks covers python/go runtime probes plus the fpc and
-// javac compile-time attack surface (languages not yet enabled in production
-// configs, toolchains present on this host).
+// javac compile-time surface. Historical probes deliberately retain the
+// original restrictive settings; current deployment coverage is in ci/deploy.
 func (a *auditor) interpretedAndJvmAttacks(ctx context.Context) {
 	limits := productionLimits()
 	limits.Wall = 15 * time.Second
@@ -687,7 +687,7 @@ func (a *auditor) interpretedAndJvmAttacks(ctx context.Context) {
 			goResult.Build.Cleanup()
 		}
 		if strings.Contains(goResult.Message, "function not implemented") {
-			a.record(fail, "go-in-sandbox", "go toolchain blocked: flock(2) returns ENOSYS inside the box, go requires it for go.mod/cache locks (kernel-level finding; remove go from language configs or fix the host)")
+			a.record(info, "go-in-sandbox", "default isolate policy blocks file locks; production enables locks only for Go compilation, never contestant execution (see docs/languages.md)")
 		} else {
 			a.record(warn, "go-attack-compile", "go probe did not compile (toolchain env?): %s %s", goResult.Failure, firstLines(goResult.Message, 6))
 		}

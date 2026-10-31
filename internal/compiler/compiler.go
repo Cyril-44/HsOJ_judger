@@ -1,37 +1,69 @@
 package compiler
 
-import "strings"
+import (
+	"fmt"
+	"strings"
 
-// Language is deployment-owned configuration. Source bytes and object paths
-// from a job are never used as executable names or shell fragments.
+	"github.com/cyril/HsOJ_judger/configs/languages"
+)
+
+// Language is deployment-owned configuration. Job content never supplies an
+// executable, a source filename, or a shell command.
 type Language struct {
-	Name        string
-	Extension   string
-	Compile     []string
-	Run         []string
-	Interpreted bool
+	Name           string
+	Extension      string
+	SourceName     string
+	Compile        []string
+	Package        []string
+	Run            []string
+	Versions       []string
+	DefaultVersion string
+	Interpreted    bool
 }
 
-// Go is intentionally absent: the go toolchain requires flock(2) for go.mod
-// and build-cache locks, and this host's kernel returns ENOSYS for flock
-// inside the isolate box, so every in-sandbox go build fails. Re-add only
-// after host-level verification (cmd/sandbox-audit go-in-sandbox probe).
-var DefaultLanguages = map[string]Language{
-	"cpp": {
-		Name: "C++", Extension: ".cpp",
-		Compile: []string{"/usr/bin/g++", "-std=c++17", "-O2", "-pipe", "-o", "{output}", "{source}"},
-		Run:     []string{"{binary}"},
-	},
-	"c": {
-		Name: "C", Extension: ".c",
-		Compile: []string{"/usr/bin/gcc", "-std=c11", "-O2", "-pipe", "-o", "{output}", "{source}"},
-		Run:     []string{"{binary}"},
-	},
-	"python": {
-		Name: "Python", Extension: ".py",
-		Run:         []string{"/usr/bin/python3", "{source}"},
-		Interpreted: true,
-	},
+func FromDefinition(def languages.Definition) Language {
+	extension := ""
+	if len(def.SourceExtensions) > 0 {
+		extension = def.SourceExtensions[0]
+	}
+	return Language{Name: def.Name, Extension: extension, SourceName: def.SourceName,
+		Compile: def.Compile, Package: def.Package, Run: def.Run,
+		Versions: def.Versions, DefaultVersion: def.DefaultVersion,
+		Interpreted: len(def.Compile) == 0}
+}
+
+var DefaultLanguages = func() map[string]Language {
+	result := make(map[string]Language)
+	for name, def := range languages.Defaults() {
+		result[name] = FromDefinition(def)
+	}
+	return result
+}()
+
+// ForVersion only interpolates deployment-approved version strings. A job can
+// never turn a version into an arbitrary tool path or command argument.
+func (def Language) ForVersion(version string) (Language, error) {
+	if len(def.Versions) == 0 {
+		return def, nil
+	}
+	if version == "" {
+		version = def.DefaultVersion
+	}
+	allowed := false
+	for _, candidate := range def.Versions {
+		if candidate == version && candidate != "" && !strings.ContainsAny(candidate, "/\\{}\x00") {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return Language{}, fmt.Errorf("unsupported %s language version %q", def.Name, version)
+	}
+	values := map[string]string{"version": version}
+	def.Compile = substitute(def.Compile, values)
+	def.Package = substitute(def.Package, values)
+	def.Run = substitute(def.Run, values)
+	return def, nil
 }
 
 func substitute(in []string, values map[string]string) []string {

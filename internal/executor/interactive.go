@@ -160,16 +160,13 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 	}
 	defer lease.Release()
 	effective := caseLimits(job, test)
-	limits := sandbox.Limits{
-		Wall: effective.Wall(), CPU: effective.CPU(), MemoryBytes: effective.Memory(),
-		OutputBytes: effective.Output(), Processes: effective.ProcessCount(),
-	}
+	userArgs, env, limits := contestantRuntime(job.Language, effective, userArgs)
 	specs := []sandbox.ProcessSpec{
 		{
 			Name: "user", Stdin: judgeToUser.reader,
 			Stdout: outputCapture.writer(),
 			Command: sandbox.Command{
-				Program: userProgram, Args: userArgs, Dir: userDir, Limits: limits,
+				Program: userProgram, Args: userArgs, Dir: userDir, Limits: limits, Env: env,
 				StderrPath: userStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
 				Mounts: []sandbox.Mount{{Host: userDir, Container: userDir, ReadOnly: true}},
 			},

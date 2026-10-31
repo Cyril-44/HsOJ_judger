@@ -85,7 +85,11 @@ fork/内存/输出炸弹——**全部被拦截**，且 verdict 分类正确。
    flock（go.mod 与构建缓存锁），箱内 go 构建必然失败并误报为
    compile_error。内核侧恢复后按 `go-in-sandbox` 探针复验再启用。
 
-## 语言启用配方（写进配置前必读）
+## 审计当时的语言启用配方
+
+以下保留当时的检查结果；2026-10-31 已补齐 Java、Go 和 Pascal，当前配置及验证见
+[语言支持](languages.md)。Go 文件锁问题来自 isolate 默认 syscall 策略，
+不应解释为宿主内核缺失该系统调用。
 
 - **Java**（未启用，工具链已验证）：
   - 编译：`/usr/lib/jvm/java-25-openjdk-amd64/bin/java -XX:+UseSerialGC -Xmx256m

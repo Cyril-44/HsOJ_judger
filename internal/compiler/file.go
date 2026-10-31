@@ -110,7 +110,15 @@ func (s FileService) Compile(ctx context.Context, request FileRequest) FileResul
 		return FileResult{Failure: FailureSandbox, Message: "create compile workspace failed"}
 	}
 	build := FileBuild{WorkDir: workspace, cleanupRoot: workspace}
-	source, err := copyIntoWorkspace(request.SourcePath, workspace, "submission"+def.Extension)
+	sourceName := def.SourceName
+	if sourceName == "" {
+		sourceName = "submission" + def.Extension
+	}
+	if filepath.Base(sourceName) != sourceName || sourceName == "." || strings.ContainsAny(sourceName, `/\\`) {
+		_ = build.Cleanup()
+		return FileResult{Failure: FailureConfiguration, Message: "invalid source filename"}
+	}
+	source, err := copyIntoWorkspace(request.SourcePath, workspace, sourceName)
 	if err != nil {
 		_ = build.Cleanup()
 		return FileResult{Failure: FailureSandbox, Message: "stage source failed"}
@@ -126,6 +134,19 @@ func (s FileService) Compile(ctx context.Context, request FileRequest) FileResul
 		}
 	}
 	build.SourcePath = source
+	if def.Extension == ".java" {
+		// Java 8 requires javac's -d directory to exist in advance.
+		classes := filepath.Join(workspace, "classes")
+		if err := os.Mkdir(classes, 0777); err != nil {
+			_ = build.Cleanup()
+			return FileResult{Failure: FailureSandbox, Message: "prepare class directory failed"}
+		}
+		// The sandbox UID differs from the worker; undo the service's 0077 umask.
+		if err := os.Chmod(classes, 0777); err != nil {
+			_ = build.Cleanup()
+			return FileResult{Failure: FailureSandbox, Message: "prepare class permissions failed"}
+		}
+	}
 	if def.Interpreted || len(def.Compile) == 0 {
 		build.Run = substitute(def.Run, map[string]string{"source": source, "binary": source})
 		result := FileResult{Build: &build, Failure: FailureNone}
@@ -155,52 +176,80 @@ func (s FileService) Compile(ctx context.Context, request FileRequest) FileResul
 	limits := compileLimits(request.Limits)
 	run := s.Runner
 	if run == nil {
+		_ = build.Cleanup()
 		return FileResult{Failure: FailureSandbox, Message: "sandbox runner is required"}
 	}
-	res := run.Run(ctx, sandbox.Command{
-		Program: args[0], Args: args[1:], Dir: workspace,
-		Env:        compileEnvironment(def),
-		Limits:     limits,
-		StdoutPath: filepath.Join(workspace, "compiler.stdout"),
-		StderrPath: filepath.Join(workspace, "compiler.stderr"),
-		Stdin:      []byte{},
-	})
-	stdoutPath := filepath.Join(workspace, "compiler.stdout")
-	stderrPath := filepath.Join(workspace, "compiler.stderr")
-	message := sanitizeCompilerMessage(readCompilerMessage(stdoutPath, stderrPath))
-	if res.TimedOut {
-		_ = build.Cleanup()
-		return FileResult{Failure: FailureTimeLimit, Message: "compilation time limit exceeded"}
+	compileCtx, cancel := context.WithTimeout(ctx, limits.Wall)
+	defer cancel()
+	steps := [][]string{args}
+	if len(def.Package) > 0 {
+		steps = append(steps, substitute(def.Package, map[string]string{"source": source, "output": executable}))
 	}
-	if res.OutputLimit {
-		_ = build.Cleanup()
-		return FileResult{Failure: FailureOutputLimit, Message: "compiler output limit exceeded"}
-	}
-	if res.MemoryLimit {
-		_ = build.Cleanup()
-		return FileResult{Failure: FailureMemoryLimit, Message: "compilation memory limit exceeded"}
-	}
-	if res.SandboxError {
-		_ = build.Cleanup()
-		message := "sandbox compilation failed"
-		if res.Err != nil {
-			message += ": " + res.Err.Error()
+	for step, command := range steps {
+		stdoutPath := filepath.Join(workspace, fmt.Sprintf("compiler-%d.stdout", step))
+		stderrPath := filepath.Join(workspace, fmt.Sprintf("compiler-%d.stderr", step))
+		res := run.Run(compileCtx, sandbox.Command{
+			Program: command[0], Args: command[1:], Dir: workspace,
+			CompileFileLocks: def.Extension == ".go",
+			Env:              compileEnvironment(def),
+			Limits:           limits,
+			StdoutPath:       stdoutPath,
+			StderrPath:       stderrPath,
+			Stdin:            []byte{},
+		})
+		message := sanitizeCompilerMessage(readCompilerMessage(stdoutPath, stderrPath))
+		if res.TimedOut {
+			_ = build.Cleanup()
+			return FileResult{Failure: FailureTimeLimit, Message: "compilation time limit exceeded"}
 		}
-		return FileResult{Failure: FailureSandbox, Message: message}
-	}
-	if res.ExitCode != 0 {
-		_ = build.Cleanup()
-		return FileResult{Failure: FailureCompileError, Message: message}
-	}
-	if res.Err != nil {
-		_ = build.Cleanup()
-		return FileResult{Failure: FailureSandbox, Message: "sandbox compilation failed"}
+		if res.OutputLimit {
+			_ = build.Cleanup()
+			return FileResult{Failure: FailureOutputLimit, Message: "compiler output limit exceeded"}
+		}
+		if res.MemoryLimit {
+			_ = build.Cleanup()
+			return FileResult{Failure: FailureMemoryLimit, Message: "compilation memory limit exceeded"}
+		}
+		if res.SandboxError {
+			_ = build.Cleanup()
+			message := "sandbox compilation failed"
+			if res.Err != nil {
+				message += ": " + res.Err.Error()
+			}
+			return FileResult{Failure: FailureSandbox, Message: message}
+		}
+		if res.ExitCode != 0 {
+			_ = build.Cleanup()
+			return FileResult{Failure: FailureCompileError, Message: message}
+		}
+		if res.Err != nil {
+			_ = build.Cleanup()
+			return FileResult{Failure: FailureSandbox, Message: "sandbox compilation failed"}
+		}
+		limits.CPU -= res.CPUTime
+		if limits.CPU <= 0 {
+			_ = build.Cleanup()
+			return FileResult{Failure: FailureTimeLimit, Message: "compilation time limit exceeded"}
+		}
 	}
 	if request.SourceSHA != "" {
 		stagedDigest, digestErr := fileDigest(source)
 		if digestErr != nil || stagedDigest != request.SourceSHA {
 			_ = build.Cleanup()
 			return FileResult{Failure: FailureSandbox, Message: "source checksum mismatch"}
+		}
+	}
+	if len(def.Package) > 0 {
+		// Archives belong to the sandbox UID and need not have execute bits.
+		// Copy through safefile before assigning the worker-owned cache format.
+		packaged := executable + ".packaged"
+		if err := copyExecutable(executable, packaged); err != nil {
+			_ = build.Cleanup()
+			return FileResult{Failure: FailureSandbox, Message: "prepare packaged output failed"}
+		}
+		if err := os.Rename(packaged, executable); err != nil {
+			_ = build.Cleanup()
+			return FileResult{Failure: FailureSandbox, Message: "stage packaged output failed"}
 		}
 	}
 	if err := validateExecutable(executable); err != nil {
@@ -360,7 +409,7 @@ func compileEnvironment(def Language) []string {
 	if def.Extension == ".go" || strings.EqualFold(def.Name, "go") {
 		// GOMAXPROCS keeps the toolchain's parallel worker processes well under
 		// the sandbox process limit; without it go build can fail with EAGAIN.
-		return []string{"HOME=/oj", "GOCACHE=/oj/.gocache", "GOPATH=/oj/.gopath", "GOPROXY=off", "GOTOOLCHAIN=local", "GOMAXPROCS=2", "PATH=/usr/bin:/bin"}
+		return []string{"HOME=/oj", "GOCACHE=/oj/.gocache", "GOPATH=/oj/.gopath", "GOPROXY=off", "GOTOOLCHAIN=local", "GO111MODULE=off", "CGO_ENABLED=0", "GOMAXPROCS=1", "PATH=/usr/bin:/bin"}
 	}
 	return []string{"HOME=/oj", "PATH=/usr/bin:/bin"}
 }

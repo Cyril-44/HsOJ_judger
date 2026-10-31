@@ -18,7 +18,15 @@
     ],
     "run": [
       "{binary}"
-    ]
+    ],
+    "versions": [
+      "11",
+      "14",
+      "17",
+      "20",
+      "23"
+    ],
+    "default_version": "17"
   },
   "c": {
     "name": "C",
@@ -47,6 +55,111 @@
     "run": [
       "/usr/bin/python3",
       "{source}"
+    ],
+    "versions": [
+      "3"
+    ],
+    "default_version": "3"
+  },
+  "java": {
+    "name": "Java",
+    "source_extensions": [
+      ".java"
+    ],
+    "source_name": "Main.java",
+    "versions": [
+      "8",
+      "11",
+      "17",
+      "21",
+      "25"
+    ],
+    "default_version": "17",
+    "compile": [
+      "/usr/lib/jvm/java-{version}-openjdk-amd64/bin/javac",
+      "-J-XX:+UseSerialGC",
+      "-J-XX:ActiveProcessorCount=1",
+      "-J-XX:-UsePerfData",
+      "-J-XX:ReservedCodeCacheSize=32m",
+      "-J-XX:CompressedClassSpaceSize=32m",
+      "-J-Xss512k",
+      "-J-Xms8m",
+      "-J-Xmx256m",
+      "-encoding",
+      "UTF-8",
+      "-proc:none",
+      "-d",
+      "classes",
+      "{source}"
+    ],
+    "package": [
+      "/usr/lib/jvm/java-{version}-openjdk-amd64/bin/jar",
+      "-J-XX:+UseSerialGC",
+      "-J-XX:ActiveProcessorCount=1",
+      "-J-XX:-UsePerfData",
+      "-J-XX:ReservedCodeCacheSize=32m",
+      "-J-XX:CompressedClassSpaceSize=32m",
+      "-J-Xss512k",
+      "-J-Xmx128m",
+      "cf",
+      "{output}",
+      "-C",
+      "classes",
+      "."
+    ],
+    "run": [
+      "/usr/lib/jvm/java-{version}-openjdk-amd64/bin/java",
+      "-XX:+UseSerialGC",
+      "-XX:ActiveProcessorCount=1",
+      "-XX:-UsePerfData",
+      "-XX:ReservedCodeCacheSize=32m",
+      "-XX:CompressedClassSpaceSize=32m",
+      "-Xss512k",
+      "-Xms8m",
+      "-Xmx{heap_mb}m",
+      "-cp",
+      "{binary}",
+      "Main"
+    ]
+  },
+  "pascal": {
+    "name": "Free Pascal",
+    "source_extensions": [
+      ".pas"
+    ],
+    "versions": [
+      "fpc"
+    ],
+    "default_version": "fpc",
+    "compile": [
+      "/usr/lib/x86_64-linux-gnu/fpc/3.2.2/ppcx64",
+      "-n",
+      "-O2",
+      "-Fu/usr/lib/x86_64-linux-gnu/fpc/3.2.2/units/x86_64-linux/*",
+      "-Fl/usr/lib/gcc/x86_64-linux-gnu/15",
+      "-o{output}",
+      "{source}"
+    ],
+    "run": [
+      "{binary}"
+    ]
+  },
+  "go": {
+    "name": "Go",
+    "source_extensions": [
+      ".go"
+    ],
+    "compile": [
+      "/usr/bin/go",
+      "build",
+      "-p=1",
+      "-trimpath",
+      "-o",
+      "{output}",
+      "{source}"
+    ],
+    "run": [
+      "{binary}"
     ]
   }
 }
