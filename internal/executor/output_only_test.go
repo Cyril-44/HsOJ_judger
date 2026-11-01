@@ -48,3 +48,33 @@ int main(int argc, char **argv) {
 		})
 	}
 }
+
+func TestOutputOnlyMissingAnswerIsWrongAnswerNotEmptyFile(t *testing.T) {
+	b := newJobBuilder(judge.ProblemOutputOnly, "")
+	b.source(nil)
+	b.testCase("submitted-empty", "", "")
+	b.source([]byte("kept\n"))
+	b.testCase("submitted", "", "kept\n")
+	b.testCase("missing-empty", "", "")
+	b.testCase("missing", "", "new\n")
+	b.job.Tests[2].Submission, b.job.Tests[3].Submission = "", ""
+	b.job.Tests[2].Group, b.job.Tests[3].Group = 2, 3
+	if err := b.job.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	request := testRequest(t, b.job, b.store)
+	request.MaxConcurrent = 3
+	result := (OutputOnlyExecutor{}).Execute(request.Context, request)
+	if result.Verdict != judge.VerdictWrongAnswer || len(result.CaseResults) != 4 {
+		t.Fatalf("missing answers stopped the job: %+v", result)
+	}
+	for i, want := range []judge.Verdict{judge.VerdictAccepted, judge.VerdictAccepted, judge.VerdictWrongAnswer, judge.VerdictWrongAnswer} {
+		item := result.CaseResults[i]
+		if item.Verdict != want {
+			t.Fatalf("case %d: %+v", i, item)
+		}
+		if i >= 2 && (item.Score != 0 || item.Output != "" || item.Message != "required answer file was not submitted") {
+			t.Fatalf("missing answer produced fabricated output: %+v", item)
+		}
+	}
+}

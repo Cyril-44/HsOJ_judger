@@ -62,9 +62,13 @@ func TestValidateAcceptsAllProblemTypes(t *testing.T) {
 	}
 }
 
-func TestOutputOnlyRequiresPerTestSubmittedFiles(t *testing.T) {
+func TestOutputOnlyValidatesPerTestSubmittedFiles(t *testing.T) {
+	missing := validJob(ProblemOutputOnly)
+	missing.Tests[0].Submission = ""
+	if err := missing.Validate(); err != nil {
+		t.Fatalf("missing original answer file must reach testcase grading: %v", err)
+	}
 	for _, change := range []func(*Job){
-		func(j *Job) { j.Tests[0].Submission = "" },
 		func(j *Job) { j.Tests[0].Submission = j.Tests[0].Answer },
 		func(j *Job) { j.Tests[0].Submission = uuid("ffff6666") },
 		func(j *Job) { j.Sources = []SourceSpec{{Role: RoleMain, FileID: j.Tests[0].Submission}} },

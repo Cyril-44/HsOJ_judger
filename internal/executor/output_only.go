@@ -33,6 +33,11 @@ func (OutputOnlyExecutor) Execute(ctx context.Context, request Request) judge.Jo
 	}
 
 	results = runCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
+		if job.Tests[index].Submission == "" {
+			result := caseResult(job, index, job.Tests[index], judge.VerdictWrongAnswer, 0)
+			result.Message = "required answer file was not submitted"
+			return result
+		}
 		submissionPath, err := request.Files.Path(ctx, job.Tests[index].Submission, judge.FileSource, "answer-submission.txt")
 		if err != nil {
 			result := caseResult(job, index, job.Tests[index], judge.VerdictSystemError, 0)

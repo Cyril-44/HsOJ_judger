@@ -168,6 +168,8 @@ type SourceSpec struct {
 // and DependsOn describe API scoring and never gate execution. Limits optionally
 // overrides the job-level limits with the group's time/memory.
 type TestCase struct {
+	// Empty means this output-only answer file was never submitted. Grade WA;
+	// a submitted empty file still has a non-empty UUID reference.
 	Submission        string  `json:"submission,omitempty"`
 	RecordInteraction *bool   `json:"record_interaction,omitempty"`
 	CaseID            string  `json:"case_id"`
@@ -533,8 +535,10 @@ func (j Job) validateTests() error {
 	for i := range j.Tests {
 		test := &j.Tests[i]
 		if j.ProblemType == ProblemOutputOnly {
-			if _, err := j.File(test.Submission, FileSource); err != nil {
-				return fmt.Errorf("tests[%d].submission: %w", i, err)
+			if test.Submission != "" {
+				if _, err := j.File(test.Submission, FileSource); err != nil {
+					return fmt.Errorf("tests[%d].submission: %w", i, err)
+				}
 			}
 		} else if test.Submission != "" {
 			return errors.New("submission files are only valid for output-only problems")
