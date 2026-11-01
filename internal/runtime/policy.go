@@ -6,6 +6,9 @@ import (
 	"github.com/cyril/HsOJ_judger/internal/judge"
 )
 
+// DefaultMaxMemoryBytes caps the sandbox memory requested by a job or testcase.
+const DefaultMaxMemoryBytes int64 = 6 << 30
+
 // resourcePolicy caps host-side staging independently of per-process sandbox
 // limits. Queue messages cannot authorize more resources than the operator.
 func (s JudgeService) resourcePolicy(job judge.Job) error {
@@ -14,7 +17,7 @@ func (s JudgeService) resourcePolicy(job judge.Job) error {
 		fileLimit = 1 << 30
 	}
 	if memoryLimit <= 0 {
-		memoryLimit = 1 << 30
+		memoryLimit = DefaultMaxMemoryBytes
 	}
 	var total int64
 	for _, file := range job.Files {

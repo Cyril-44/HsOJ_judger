@@ -145,7 +145,7 @@ func main() {
 		WorkRoot: workRoot, MaxConcurrent: maxConcurrent,
 		TestlibDir: testlibDir, TestlibSHA: testlibSHA,
 		MaxFileBytes:   int64(envInt("JUDGE_MAX_FILE_BYTES", 1<<30)),
-		MaxMemoryBytes: int64(envInt("JUDGE_MAX_MEMORY_BYTES", 1<<30)),
+		MaxMemoryBytes: int64(envInt("JUDGE_MAX_MEMORY_BYTES", int(runtime.DefaultMaxMemoryBytes))),
 	}
 	consumerName := envOr("JUDGE_CONSUMER", hostname()+"-"+strconv.Itoa(os.Getpid()))
 	consumer := &stream.RedisConsumer{
@@ -165,7 +165,7 @@ func main() {
 		ReclaimEvery:   envDuration("JUDGE_RECLAIM_EVERY", 30*time.Second),
 	}
 	logger.Info("judge worker started", "cpus", cpus, "parallel_cases", maxConcurrent, "sandbox", sandboxName,
-		"consumer", consumerName, "schema_version", judge.SchemaVersion)
+		"consumer", consumerName, "schema_version", judge.SchemaVersion, "max_memory_bytes", service.MaxMemoryBytes)
 	if err := worker.Run(ctx); err != nil {
 		logger.Error("judge worker stopped", "error", err)
 		os.Exit(1)

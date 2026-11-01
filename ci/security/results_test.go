@@ -109,9 +109,9 @@ func TestWorkerRejectsExcessiveResourcesBeforeFetchingObjects(t *testing.T) {
 				job.Tests[0].Submission = ""
 				job.Files[0].Bytes = 16<<20 + 1
 			case "memory":
-				job.Limits.MemoryBytes = 1<<30 + 1
+				job.Limits.MemoryBytes = judgeruntime.DefaultMaxMemoryBytes + 1
 			case "case-memory":
-				job.Tests[0].Limits = &judge.Limits{MemoryBytes: 1<<30 + 1}
+				job.Tests[0].Limits = &judge.Limits{MemoryBytes: judgeruntime.DefaultMaxMemoryBytes + 1}
 			}
 			if err := job.Validate(); err != nil {
 				t.Fatalf("fixture invalid before resource policy: %v", err)
@@ -121,6 +121,21 @@ func TestWorkerRejectsExcessiveResourcesBeforeFetchingObjects(t *testing.T) {
 				t.Fatalf("resource policy did not reject before fetch: %+v", result)
 			}
 		})
+	}
+}
+
+func TestWorkerAcceptsSixGiBMemoryBudgetAndHonorsExplicitCap(t *testing.T) {
+	job, fixture := outputFixture("42\n", "42\n")
+	job.Limits.MemoryBytes = 6 << 30
+	job.Tests[0].Limits = &judge.Limits{MemoryBytes: 6 << 30}
+	service := judgeruntime.JudgeService{Objects: object.NewRegistry(fixture), WorkRoot: t.TempDir()}
+	result := service.Judge(context.Background(), job)
+	if result.Verdict != judge.VerdictAccepted || len(result.CaseResults) != 1 {
+		t.Fatalf("6 GiB rejected by the default memory policy: %+v", result)
+	}
+	service.MaxMemoryBytes = 2 << 30
+	if result := service.Judge(context.Background(), job); result.Verdict != judge.VerdictSystemError || result.Message != "job memory exceeds worker budget" {
+		t.Fatalf("explicit operator budget ignored: %+v", result)
 	}
 }
 

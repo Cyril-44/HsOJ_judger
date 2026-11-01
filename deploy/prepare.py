@@ -123,6 +123,7 @@ def prepare(output, project):
                 "JUDGE_COMPILE_CACHE_MAX_BYTES": str(256 << 20), "JUDGE_COMPILE_CACHE_MAX_ITEMS": "4096"})
     env.pop("JUDGE_ALLOW_INSECURE_SANDBOX", None)
     env.pop("JUDGE_CONSUMER", None)  # hostname + PID identifies each service instance.
+    env.setdefault("JUDGE_MAX_MEMORY_BYTES", str(6 << 30))
     write_private(output / "judge.env", environment(env))
     write_private(output / "streams.json", json.dumps(names) + "\n")
     for name in ("hsoj-judge.service", "hsoj-judge-directories.service", "var-lib-hsoj\\x2djudge.mount", "var-lib-isolate.mount", "api-redis.conf"):

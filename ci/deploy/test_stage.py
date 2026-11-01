@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 sys.path.insert(0, str(DEPLOY))
@@ -21,6 +22,39 @@ def module(name, filename):
 stage = module("stage_bundle", "stage-bundle.py")
 admin = module("load_minio_admin", "load-minio-admin.py")
 prepare = module("prepare_bundle", "prepare.py")
+memory = module("memory_budget", "set-memory-budget.py")
+
+
+class MemoryBudgetConfiguration(unittest.TestCase):
+    def test_updates_only_budget_and_retains_private_backup(self):
+        with tempfile.TemporaryDirectory(prefix="hsoj-memory-") as directory:
+            path = Path(directory) / "judge.env"
+            original = b'# existing settings\nREDIS_URL="fixture-only"\nJUDGE_CPUS=2,4\nJUDGE_MAX_MEMORY_BYTES=1073741824\n'
+            path.write_bytes(original)
+            restart = Mock()
+            backup = memory.apply(path, 6 << 30, restart)
+            self.assertEqual(path.read_bytes(), original.replace(b"1073741824", b"6442450944"))
+            self.assertEqual(backup.read_bytes(), original)
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            restart.assert_called_once_with()
+
+    def test_failed_restart_restores_original_configuration(self):
+        with tempfile.TemporaryDirectory(prefix="hsoj-memory-") as directory:
+            path = Path(directory) / "judge.env"
+            original = b'JUDGE_CPUS=2\nJUDGE_MAX_MEMORY_BYTES=1073741824\n'
+            path.write_bytes(original)
+            restart = Mock(side_effect=[RuntimeError("fixture startup failure"), None])
+            with self.assertRaises(RuntimeError):
+                memory.apply(path, 6 << 30, restart)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(restart.call_count, 2)
+            self.assertEqual(len(list(Path(directory).glob("*.bak"))), 1)
+
+    def test_missing_and_duplicate_settings(self):
+        self.assertEqual(memory.updated_environment(b"JUDGE_CPUS=2", 6 << 30), b"JUDGE_CPUS=2\nJUDGE_MAX_MEMORY_BYTES=6442450944\n")
+        duplicate = b"JUDGE_MAX_MEMORY_BYTES=1\nexport JUDGE_MAX_MEMORY_BYTES=2\n"
+        self.assertEqual(memory.updated_environment(duplicate, 6 << 30), b"JUDGE_MAX_MEMORY_BYTES=6442450944\n" * 2)
 
 
 class ParallelConfiguration(unittest.TestCase):

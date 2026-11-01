@@ -18,6 +18,22 @@ API 支持带账户密码的 `redis://`，以及校验证书的 `rediss://`；�
 
 逐点进度、单核/多核切换、CPU 编号和现有服务的版本更新见 [实时评测与并行执行](../docs/realtime-judging.md)。后续版本更新使用 `install-release.py`，无需重复运行首次安装的主机切换流程。
 
+## Job 沙箱内存预算
+
+`JUDGE_MAX_MEMORY_BYTES` 默认 **6 GiB（6442450944 字节）**，同时检查任务级和测试点级的内存申请。
+它是可接受的单沙箱上限，不会给每题预分配 6 GiB；实际限额仍取题目/测试点配置。
+并发测试点分别消耗内存，应按主机资源设置并发数。
+
+现有服务可用已安装的 Worker 直接调整，不必替换二进制：
+
+```bash
+sudo python3 /home/cyril/HsOJ/judger/deploy/set-memory-budget.py --apply
+```
+
+命令只修改 `/etc/hsoj/judge.env` 的内存预算，保留其他设置；原配置以 `0600` 备份，
+重启失败时自动恢复。成功后输出备份位置和回滚命令。省略 `--apply` 仅预览，
+`--gib` 可指定 6–16 GiB。Worker 主进程的 systemd 内存限额与此独立，保持不变。
+
 ## 日常服务管理
 
 | 服务 | systemd 范围 | 状态命令 |
