@@ -22,6 +22,12 @@ func TestTraditionalAcceptedAndWrongAnswer(t *testing.T) {
 	if got.CaseResults[0].Output != "ok" {
 		t.Fatalf("output artifact: %q", got.CaseResults[0].Output)
 	}
+	if got.CaseResults[0].CheckerMessage != "output and answer are identical." || got.CaseResults[0].Message != "" {
+		t.Fatalf("accepted default checker diagnostic: %+v", got.CaseResults[0])
+	}
+	if got.CaseResults[1].CheckerMessage != "wrong answer on line 1, word 1." || got.CaseResults[1].Message != "" {
+		t.Fatalf("wrong-answer default checker diagnostic: %+v", got.CaseResults[1])
+	}
 }
 
 func TestTraditionalDefaultCheckerIgnoresTrailing(t *testing.T) {

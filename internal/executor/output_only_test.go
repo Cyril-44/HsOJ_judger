@@ -42,6 +42,14 @@ int main(int argc, char **argv) {
 					t.Fatalf("case %d: %+v", i, result.CaseResults[i])
 				}
 			}
+			if kind == judge.CheckerDefault {
+				if result.CaseResults[0].CheckerMessage != "output and answer are identical." || result.CaseResults[0].Message != "" {
+					t.Fatalf("accepted default checker diagnostic: %+v", result.CaseResults[0])
+				}
+				if result.CaseResults[2].CheckerMessage != "wrong answer on line 1, word 1." || result.CaseResults[2].Message != "" {
+					t.Fatalf("wrong-answer default checker diagnostic: %+v", result.CaseResults[2])
+				}
+			}
 			if result.Verdict != judge.VerdictWrongAnswer || strings.Contains(result.Message, "compile") {
 				t.Fatalf("result: %+v", result)
 			}

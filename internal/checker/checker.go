@@ -171,10 +171,14 @@ func defaultFiles(ctx context.Context, request FileRequest) Outcome {
 		return Outcome{Message: "read answer failed", Fatal: true}
 	}
 	defer expected.Close()
-	if trailingEqual(ctx, actual, expected) {
-		return Outcome{Accepted: true, Score: 100}
+	line, word, equal, err := compareDefault(ctx, actual, expected)
+	if err != nil {
+		return Outcome{Message: "read checker input failed", Fatal: true}
 	}
-	return Outcome{Message: "output differs", Score: 0}
+	if equal {
+		return Outcome{Accepted: true, Score: 100, Message: "output and answer are identical."}
+	}
+	return Outcome{Message: fmt.Sprintf("wrong answer on line %d, word %d.", line, word), Score: 0}
 }
 
 // testlib runs the compiled checker with the testlib argument convention:
@@ -356,47 +360,57 @@ func streamsEqual(left, right io.Reader) (bool, error) {
 	}
 }
 
-// trailingEqual compares line extents, keeping only a fixed-size scan buffer.
-// Long lines and millions of blank lines never allocate proportional memory.
-func trailingEqual(ctx context.Context, actual, expected *os.File) bool {
+// compareDefault preserves the default checker's line-oriented byte comparison
+// while reporting the first differing physical line and token ordinal.
+func compareDefault(ctx context.Context, actual, expected *os.File) (line, word int64, equal bool, err error) {
 	left, right := newExtentReader(ctx, actual), newExtentReader(ctx, expected)
 	comparator := newRangeComparator(ctx, actual, expected)
-	for {
+	var surplusBlankLine int64
+	for line = 1; ; line++ {
 		a, ae, err := left.line()
 		if err != nil {
-			return false
+			return 0, 0, false, err
 		}
 		b, be, err := right.line()
 		if err != nil {
-			return false
+			return 0, 0, false, err
+		}
+		if ae && be {
+			return 0, 0, true, nil
 		}
 		if ae || be {
-			if ae && be {
-				return true
-			}
-			rest, current := right, b
-			if be {
-				rest, current = left, a
-			}
-			if current.size != 0 {
-				return false
-			}
-			for {
-				next, eof, err := rest.line()
-				if err != nil || next.size != 0 {
-					return false
+			// A surplus empty or whitespace-only line is ignored only when it
+			// is trailing. Remember the first one until EOF confirms it is
+			// trailing; later content makes that blank line the first mismatch.
+			if ae && b.size == 0 || be && a.size == 0 {
+				if surplusBlankLine == 0 {
+					surplusBlankLine = line
 				}
-				if eof {
-					return true
-				}
+				continue
 			}
+			if surplusBlankLine != 0 {
+				return surplusBlankLine, 1, false, nil
+			}
+			return line, 1, false, nil
 		}
-		if a.size != b.size {
-			return false
+		offset, same, err := comparator.firstDifference(a, b)
+		if err != nil {
+			return 0, 0, false, err
 		}
-		equal, err := comparator.equal(a, b)
-		if err != nil || !equal {
-			return false
+		if !same {
+			wordA, err := comparator.wordOrdinal(actual, a, offset)
+			if err != nil {
+				return 0, 0, false, err
+			}
+			wordB, err := comparator.wordOrdinal(expected, b, offset)
+			if err != nil {
+				return 0, 0, false, err
+			}
+			word = min(wordA, wordB)
+			if word < 1 {
+				word = 1
+			}
+			return line, word, false, nil
 		}
 	}
 }
@@ -414,25 +428,29 @@ func newExtentReader(ctx context.Context, file *os.File) *extentReader {
 func (r *extentReader) line() (extent, bool, error) {
 	result := extent{start: r.offset}
 	saw := false
+	var contentSize, trailingWhitespace int64
 	for {
 		if err := r.ctx.Err(); err != nil {
 			return result, false, err
 		}
 		data, err := r.reader.ReadSlice('\n')
-		size := len(data)
-		newline := size > 0 && data[size-1] == '\n'
+		newline := len(data) > 0 && data[len(data)-1] == '\n'
+		content := data
 		if newline {
-			size--
+			content = content[:len(content)-1]
 		}
-		for size > 0 && (data[size-1] == ' ' || data[size-1] == '\t' || data[size-1] == '\r') {
-			size--
-		}
-		if size > 0 {
-			result.size = r.offset - result.start + int64(size)
+		for _, ch := range content {
+			if ch == ' ' || ch == '\t' || ch == '\r' {
+				trailingWhitespace++
+				continue
+			}
+			contentSize += trailingWhitespace + 1
+			trailingWhitespace = 0
 		}
 		r.offset += int64(len(data))
 		saw = saw || len(data) > 0
 		if newline || err == io.EOF {
+			result.size = contentSize
 			return result, !saw, nil
 		}
 		if err != nil && err != bufio.ErrBufferFull {
@@ -567,4 +585,82 @@ func (c *rangeComparator) equal(a, b extent) (bool, error) {
 		offset += int64(n)
 	}
 	return true, nil
+}
+
+func (c *rangeComparator) firstDifference(a, b extent) (int64, bool, error) {
+	limit := min(a.size, b.size)
+	for offset := int64(0); offset < limit; {
+		if err := c.ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		size := min(int64(len(c.a)), limit-offset)
+		n, err := c.left.ReadAt(c.a[:size], a.start+offset)
+		if err != nil {
+			return 0, false, err
+		}
+		m, err := c.right.ReadAt(c.b[:size], b.start+offset)
+		if err != nil {
+			return 0, false, err
+		}
+		if n != m {
+			return 0, false, io.ErrUnexpectedEOF
+		}
+		for i := 0; i < n; i++ {
+			if c.a[i] != c.b[i] {
+				return offset + int64(i), false, nil
+			}
+		}
+		offset += int64(n)
+	}
+	return limit, a.size == b.size, nil
+}
+
+func (c *rangeComparator) wordOrdinal(file *os.File, line extent, position int64) (int64, error) {
+	limit := min(position, line.size)
+	var words int64
+	inWord := false
+	for offset := int64(0); offset < limit; {
+		if err := c.ctx.Err(); err != nil {
+			return 0, err
+		}
+		size := min(int64(len(c.a)), limit-offset)
+		n, err := file.ReadAt(c.a[:size], line.start+offset)
+		if err != nil {
+			return 0, err
+		}
+		for _, ch := range c.a[:n] {
+			if diagnosticWhitespace(ch) {
+				inWord = false
+				continue
+			}
+			if !inWord {
+				words++
+				inWord = true
+			}
+		}
+		offset += int64(n)
+	}
+	if position >= line.size {
+		return words + 1, nil
+	}
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	_, err := file.ReadAt(c.a[:1], line.start+position)
+	if err != nil {
+		return 0, err
+	}
+	if diagnosticWhitespace(c.a[0]) || !inWord {
+		return words + 1, nil
+	}
+	return words, nil
+}
+
+func diagnosticWhitespace(ch byte) bool {
+	switch ch {
+	case ' ', '\t', '\r', '\v', '\f':
+		return true
+	default:
+		return false
+	}
 }

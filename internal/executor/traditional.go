@@ -266,7 +266,10 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 		return finish()
 	}
 	if !outcome.Accepted {
-		base.Verdict, base.Message = judge.VerdictWrongAnswer, outcome.Message
+		base.Verdict = judge.VerdictWrongAnswer
+		if plan.config.Kind != checker.KindDefault {
+			base.Message = outcome.Message
+		}
 		base.CheckerMessage = outcome.Message
 		return finish()
 	}

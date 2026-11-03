@@ -90,7 +90,10 @@ func gradeOutputOnlyCase(ctx context.Context, request Request, plan *checkerPlan
 	if outcome.Accepted {
 		result.Verdict, result.Score = judge.VerdictAccepted, clampScore(outcome.Score)
 	} else {
-		result.Verdict, result.Score, result.Message = judge.VerdictWrongAnswer, 0, outcome.Message
+		result.Verdict, result.Score = judge.VerdictWrongAnswer, 0
+		if plan.config.Kind != checker.KindDefault {
+			result.Message = outcome.Message
+		}
 	}
 	result.CheckerMessage = outcome.Message
 	result.OutputBytes = answerBytes

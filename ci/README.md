@@ -28,6 +28,10 @@ JUDGE_SECURITY_REAL_ISOLATE=1 go test -race ./internal/checker -run TestRealIsol
 Checker 回归使用本地临时 C++/testlib 程序和 `0600` 文件，复现生产服务
 `UMask=0077` 下的文件交接；真实 isolate 验证 AC/WA、单独的提交答案文件、
 空输入/答案，以及 Checker 无法改写测试文件。不连接业务队列或数据库。
+默认比较器回归还覆盖逐行尾空白与末尾空行归一化、CRLF、长行和跨 64 KiB
+边界空白，并断言 WA 报告 1-based 行号和词序号、AC 写入
+`output and answer are identical.`。执行器测试检查该消息进入每个测试点的
+`checker_message`，供 API 保存为 checker 输出 artifact；常规错误消息不重复它。
 
 `ci/deploy/run.sh` 验证部署检查脚本、服务启动依赖和 MinIO 身份检查工具；只使用本地临时 Redis 与 HTTP 模拟服务，不执行管理员安装。Redis 权限模板的实际交付回归位于 `ci/security/redis_acl_test.go`。详细部署步骤见 [`deploy/README.zh-CN.md`](../deploy/README.zh-CN.md)。
 
