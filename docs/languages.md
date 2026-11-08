@@ -7,7 +7,7 @@
 | --- | --- |
 | C++ 11 / 14 / 17 / 20 / 23 | `/usr/bin/g++`，按 `language_version` 设置标准；省略时 C++17 |
 | Java 8 / 11 / 17 / 21 / 25 | `/usr/lib/jvm/java-<版本>-openjdk-amd64/bin/{javac,jar,java}`；省略时 17 |
-| Free Pascal | FPC 3.2.2 的 `ppcx64`；显式配置单元和链接库目录 |
+| Pascal | FPC 3.2.2 的 `ppcx64`；显式配置单元和链接库目录 |
 | Python 3 | `/usr/bin/python3` |
 | Go | `/usr/bin/go`，禁用 cgo、网络依赖和自动下载工具链 |
 | C | `/usr/bin/gcc`，默认 C11 |

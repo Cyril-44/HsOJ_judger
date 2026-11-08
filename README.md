@@ -69,7 +69,7 @@ go vet ./...
 持续验证入口：`bash ci/run.sh`（Go 竞态检查、编译与执行器/协议回归）。
 
 目前支持网站显示的全部 14 个语言选项（五种 C++ 标准、五个 Java 版本、
-C、Go、Python 3、Free Pascal）；工具链要求和隔离验证见 [语言支持](docs/languages.md)。
+C、Go、Python 3、Pascal）；工具链要求和隔离验证见 [语言支持](docs/languages.md)。
 
 本地安全检查与修复记录见 [2026-10-14 记录](docs/security-review-2026-10-14.md)。MinIO 目标必须在 Worker 配置中固定；工作目录、缓存和凭据须由 Worker 用户独占。Redis 消费租约会在评测期间续期，只有当前任务所有者可以发布结果并确认任务。
 
