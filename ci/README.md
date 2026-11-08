@@ -12,7 +12,7 @@
 检查 A/B CPU 用时、A+B 总和、峰值内存、完整大输出、错误回复和可选 harness；不会启动已部署 Worker。
 `TestCommunicationTemplates` 直接使用 `examples/communication/` 中三个独立交互器和样例。
 
-`ci/security` 使用本地临时数据验证文件回收、对象存储目标限制、并发下载去重、检查器内存和缓存容量。队列测试启动独立的 `redis-server`，仅监听私有 UNIX socket，不连接业务 Redis。运行环境需安装 Python 3、C++ 编译器与 redis-server。
+`ci/security` 使用本地临时数据验证文件回收、对象存储目标限制、并发下载去重、检查器内存和缓存容量。队列测试启动独立的 `redis-server`，仅监听私有 UNIX socket，不连接业务 Redis。运行环境需安装 Python 3、C++ 编译器与 Redis 8.0.5；GitHub Actions 从 Redis 官方发布源下载带 SHA-256 校验的 8.0.5 源码，并优先使用该构建的 `redis-server`/`redis-cli`，以匹配部署主机的 ACL 命令支持。
 
 入口同时执行 `go vet`、构建与固定版本的 `govulncheck`（扫描生产 Worker 的可达调用）。扫描器读取公开漏洞数据库。
 

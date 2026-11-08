@@ -8,6 +8,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Install local queue fixture dependency
-        run: sudo apt-get update && sudo apt-get install -y redis-server
+      - name: Build pinned Redis queue fixture
+        run: |
+          version=8.0.5
+          archive="$RUNNER_TEMP/redis-$version.tar.gz"
+          curl --fail --location --retry 3 "https://download.redis.io/releases/redis-$version.tar.gz" --output "$archive"
+          echo '012bca956fc7151abc2281950e69768ee9c53ce4b36588772041675bc95fd313  '"$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/redis-src"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/redis-src"
+          make -C "$RUNNER_TEMP/redis-src/redis-$version" -j2
+          echo "$RUNNER_TEMP/redis-src/redis-$version/src" >> "$GITHUB_PATH"
       - run: bash ci/run.sh
