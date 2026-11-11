@@ -4,8 +4,54 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cyril/HsOJ_judger/internal/compiler"
 	"github.com/cyril/HsOJ_judger/internal/judge"
 )
+
+func TestApplyLanguageConfigAddsHSOJDefault(t *testing.T) {
+	tests := []struct {
+		name, language string
+		definition     compiler.Language
+		job            judge.Job
+		want           []string
+	}{
+		{name: "cpp version and options", language: "cpp", definition: compiler.Language{Extension: ".cpp", Compile: []string{"g++", "-std=c++17", "-o", "{output}"}}, job: judge.Job{LanguageVersion: "20", LanguageOptions: "-DEXTRA=1"}, want: []string{"g++", "-std=c++20", "-o", "{output}", hsojCompileFlag, "-DEXTRA=1"}},
+		{name: "c options already contain default", language: "c", definition: compiler.Language{Extension: ".c", Compile: []string{"gcc", "-std=c11", hsojCompileFlag}}, job: judge.Job{LanguageOptions: "-DOTHER=1"}, want: []string{"gcc", "-std=c11", hsojCompileFlag, "-DOTHER=1"}},
+		{name: "other language unchanged", language: "python", definition: compiler.Language{Extension: ".py", Compile: []string{"python-compiler", "{source}"}}, job: judge.Job{LanguageOptions: "-DOTHER=1"}, want: []string{"python-compiler", "{source}", "-DOTHER=1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := applyLanguageConfig(tt.language, tt.definition, tt.job)
+			if strings.Join(got.Compile, "\x00") != strings.Join(tt.want, "\x00") {
+				t.Fatalf("compile argv = %q, want %q", got.Compile, tt.want)
+			}
+		})
+	}
+}
+
+func TestTraditionalCAndCppExposeHSOJ(t *testing.T) {
+	for _, language := range []string{"c", "cpp"} {
+		t.Run(language, func(t *testing.T) {
+			b := newJobBuilder(judge.ProblemTraditional, language)
+			if language == "c" {
+				b.source([]byte("#if !defined(HSOJ) || HSOJ != 1\n#error HSOJ macro missing\n#endif\n#include <stdio.h>\nint main(){printf(\"42\\n\");}\n"))
+			} else {
+				b.source([]byte("#if !defined(HSOJ) || HSOJ != 1\n#error HSOJ macro missing\n#endif\n#include <iostream>\nint main(){std::cout << 42 << '\\n';}\n"))
+			}
+			b.job.LanguageOptions = "-DANSWER=42"
+			b.testCase("macro", "", "42")
+			job := b.job2()
+			request := testRequest(t, job, b.store)
+			if language == "c" {
+				request.Compiler.Languages["c"] = compiler.Language{Name: "C", Extension: ".c", Compile: []string{"/usr/bin/gcc", "-std=c11", "-O2", "-o", "{output}", "{source}"}, Run: []string{"{binary}"}}
+			}
+			got := (TraditionalExecutor{}).Execute(t.Context(), request)
+			if got.Verdict != judge.VerdictAccepted {
+				t.Fatalf("result=%+v compile=%q", got, got.CompileError)
+			}
+		})
+	}
+}
 
 func TestTraditionalAcceptedAndWrongAnswer(t *testing.T) {
 	b := newJobBuilder(judge.ProblemTraditional, "python")

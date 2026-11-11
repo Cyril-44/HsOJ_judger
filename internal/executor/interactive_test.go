@@ -100,6 +100,9 @@ func TestCommunicationSingleSource(t *testing.T) {
 		"}",
 	}, "\n")
 	userSource := strings.Join([]string{
+		"#if !defined(HSOJ) || HSOJ != 1",
+		"#error HSOJ macro missing from single-source link",
+		"#endif",
 		"#include <cstring>",
 		"#include <cstdio>",
 		"int solve(const char* prompt) {",
@@ -114,9 +117,14 @@ func TestCommunicationSingleSource(t *testing.T) {
 		Mode:    judge.CommunicationSingleSource,
 		Harness: &judge.FileRef{FileID: b.addFile(judge.FileHarness, []byte(harness))},
 	}
-	got := runRequest(t, b.job2(), b.store)
-	if got.Verdict != judge.VerdictAccepted {
-		t.Fatalf("result=%+v case=%+v", got, got.CaseResults[0])
+	for _, options := range []string{"", "-DHSOJ"} {
+		t.Run("options="+options, func(t *testing.T) {
+			b.job.LanguageOptions = options
+			got := runRequest(t, b.job2(), b.store)
+			if got.Verdict != judge.VerdictAccepted {
+				t.Fatalf("result=%+v case=%+v", got, got.CaseResults[0])
+			}
+		})
 	}
 }
 

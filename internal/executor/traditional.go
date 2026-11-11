@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -479,6 +480,8 @@ func isCFamily(extension string) bool {
 	return false
 }
 
+const hsojCompileFlag = "-DHSOJ"
+
 // applyLanguageConfig rewrites the language definition per the job's
 // language_version (cpp/c -std selection) and appends language_options to the
 // compile argv. The transformed definition participates in the compile-cache
@@ -492,6 +495,9 @@ func applyLanguageConfig(language string, def compiler.Language, job judge.Job) 
 		return def
 	}
 	compile := append([]string(nil), def.Compile...)
+	if isCFamily(def.Extension) && !slices.Contains(compile, hsojCompileFlag) && !slices.Contains(extra, hsojCompileFlag) {
+		compile = append(compile, hsojCompileFlag)
+	}
 	prefix := ""
 	switch language {
 	case "cpp":

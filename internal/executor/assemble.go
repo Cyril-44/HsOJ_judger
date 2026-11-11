@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -236,7 +237,11 @@ func linkSingleSourceProgram(ctx context.Context, request Request, store *FileSt
 		"/usr/bin/g++", std, "-O2", "-pipe", "-w", "-I.",
 		"-o", destination, harnessCopy, userCopy,
 	}
-	args = append(args, strings.Fields(job.LanguageOptions)...)
+	options := strings.Fields(job.LanguageOptions)
+	if !slices.Contains(options, hsojCompileFlag) {
+		args = append(args, hsojCompileFlag)
+	}
+	args = append(args, options...)
 	runner := request.Compiler.Runner
 	if runner == nil {
 		runner = request.Runner
