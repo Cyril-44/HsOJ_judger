@@ -128,6 +128,19 @@ func TestDeploymentACLAllowsDeliveryAndLimitsEachIdentity(t *testing.T) {
 	if err := api.XAdd(ctx, &redis.XAddArgs{Stream: stream.ResultStream, Values: map[string]any{"payload": "{}"}}).Err(); err == nil {
 		t.Fatal("API can forge worker results")
 	}
+	for _, command := range [][]any{{"PUBLISH", "hsoj:upload:session-1", "progress"}, {"SUBSCRIBE", "hsoj:upload:session-1"}, {"UNSUBSCRIBE", "hsoj:upload:session-1"}} {
+		if err := api.Do(ctx, command...).Err(); err != nil {
+			t.Fatalf("API upload channel permission %v: %v", command, err)
+		}
+	}
+	for _, channel := range []string{"other:upload:session-1", "hsoj:other:upload:session-1"} {
+		if err := api.Do(ctx, "PUBLISH", channel, "progress").Err(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+			t.Fatalf("API publish to unrelated channel %q: %v", channel, err)
+		}
+	}
+	if err := worker.Do(ctx, "PUBLISH", "hsoj:upload:session-1", "progress").Err(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+		t.Fatalf("worker published upload progress: %v", err)
+	}
 	if err := operator.Do(ctx, "ACL", "SETUSER", "default", "reset", "off").Err(); err != nil {
 		t.Fatal(err)
 	}
