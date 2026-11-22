@@ -94,6 +94,19 @@ func TestValidateRejectsWrongKindReference(t *testing.T) {
 	}
 }
 
+func TestValidateAcceptsSelfDependency(t *testing.T) {
+	job := validJob(ProblemTraditional)
+	job.Tests[0].Group = 1
+	job.Tests[0].DependsOn = []int{1}
+	if err := job.Validate(); err != nil {
+		t.Fatalf("API-supported self dependency was rejected: %v", err)
+	}
+	job.Tests[0].DependsOn = []int{0}
+	if err := job.Validate(); err == nil {
+		t.Fatal("accepted a non-positive dependency ordinal")
+	}
+}
+
 func TestValidateRejectsUnknownReference(t *testing.T) {
 	job := validJob(ProblemTraditional)
 	job.Tests[0].Input = uuid("ffff6666")

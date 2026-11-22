@@ -425,7 +425,7 @@ func overallVerdict(results []judge.CaseResult) judge.Verdict {
 		}
 	}
 	for _, result := range results {
-		if result.Verdict != judge.VerdictAccepted {
+		if result.Verdict != judge.VerdictAccepted && result.Verdict != judge.VerdictSkipped {
 			return result.Verdict
 		}
 	}

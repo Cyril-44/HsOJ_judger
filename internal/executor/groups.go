@@ -8,7 +8,7 @@ import (
 )
 
 // caseGroup collects the tests of one protocol-v3 subtask. The tests array
-// preserves case numbering. Groups are metadata, never execution barriers.
+// preserves case numbering and groups determine the fair enqueue order.
 type caseGroup struct {
 	min     bool
 	indices []int
@@ -60,9 +60,10 @@ func caseOrder(tests []judge.TestCase) []int {
 }
 
 // runCases flattens every subtask into case tasks. The shared pool also serves
-// other submissions; only API scoring interprets min/dependency relationships.
+// other submissions. The per-run cutoff only skips cases that have not started.
 func runCases(ctx context.Context, request Request, runCase func(context.Context, int) judge.CaseResult) []judge.CaseResult {
 	job := request.Job
+	cutoff := newCaseCutoff(job.Tests)
 	results := make([]judge.CaseResult, len(job.Tests))
 	workers := request.MaxConcurrent
 	if workers <= 0 {
@@ -88,11 +89,34 @@ func runCases(ctx context.Context, request Request, runCase func(context.Context
 		go func() {
 			defer wg.Done()
 			for index := range ready {
-				result := caseResult(job, index, job.Tests[index], judge.VerdictSystemError, 0)
+				test := job.Tests[index]
+				result := caseResult(job, index, test, judge.VerdictSystemError, 0)
 				result.Message = "case execution cancelled"
+				skip := func(ctx context.Context) bool {
+					if ctx.Err() != nil {
+						return true
+					}
+					reason := cutoff.skipReason(test.Group)
+					if reason == "" {
+						return false
+					}
+					result = caseResult(job, index, test, judge.VerdictSkipped, 0)
+					result.Message = reason
+					return true
+				}
+				if skip(ctx) {
+					deliveries <- delivery{index, result}
+					continue
+				}
 				execute := func(ctx context.Context) {
+					if skip(ctx) {
+						return
+					}
 					started <- index
 					result = runCase(ctx, index)
+					if ctx.Err() == nil {
+						cutoff.finish(test.Group, result)
+					}
 				}
 				if request.Pool != nil {
 					if err := request.Pool.Do(ctx, participants, execute); err != nil {

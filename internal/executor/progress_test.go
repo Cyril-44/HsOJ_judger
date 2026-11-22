@@ -130,7 +130,7 @@ func TestLiveCasesRespectParallelismAndCPUOwnership(t *testing.T) {
 	}
 }
 
-func TestLiveProgressIncludesEveryMinAndDependentCase(t *testing.T) {
+func TestLiveProgressFinishesSkippedCasesWithoutStartingThem(t *testing.T) {
 	job := judge.Job{JobID: "job", RunID: "run", Attempt: 1, Tests: []judge.TestCase{
 		{CaseID: "first", Group: 1, Scoring: judge.ScoringMin},
 		{CaseID: "tail", Group: 1, Scoring: judge.ScoringMin},
@@ -144,20 +144,24 @@ func TestLiveProgressIncludesEveryMinAndDependentCase(t *testing.T) {
 		}
 		return caseResult(job, index, job.Tests[index], judge.VerdictAccepted, 100)
 	})
-	if len(events) != 6 || events[0].Phase != judge.ProgressCaseStarted {
+	if len(events) != 4 || events[0].Phase != judge.ProgressCaseStarted || events[0].Case.CaseNo != 1 {
 		t.Fatalf("unexpected progress: %+v", events)
 	}
 	seen := map[int]bool{}
-	for i := 0; i < len(events); i += 2 {
-		start, finish := events[i], events[i+1]
-		if start.Phase != judge.ProgressCaseStarted || finish.Phase != judge.ProgressCaseFinished || start.Case.CaseNo != finish.Case.CaseNo || seen[start.Case.CaseNo] {
-			t.Fatal("case progress was lost or mixed")
+	for _, event := range events[1:] {
+		if err := event.Validate(); err != nil {
+			t.Fatal(err)
 		}
-		seen[start.Case.CaseNo] = true
+		i := event.Case.CaseNo
+		if event.Phase != judge.ProgressCaseFinished || seen[i] ||
+			event.Case.Verdict != string(results[i-1].Verdict) {
+			t.Fatalf("case progress was lost or mixed: %+v", event)
+		}
+		seen[i] = true
 	}
 	for i := 1; i < 3; i++ {
-		if results[i].Verdict != judge.VerdictAccepted {
-			t.Fatal("scoring metadata prevented case execution")
+		if results[i].Verdict != judge.VerdictSkipped {
+			t.Fatal("case was not skipped")
 		}
 	}
 }

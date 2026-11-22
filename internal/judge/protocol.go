@@ -95,8 +95,7 @@ const (
 	VerdictPathEscape         Verdict = "system_error"
 	VerdictInvalidJob         Verdict = "system_error"
 	VerdictUnsupportedProblem Verdict = "system_error"
-	// VerdictSkipped represents historical unexecuted cases. Current scheduling
-	// executes every case regardless of subtask scoring and dependencies.
+	// VerdictSkipped represents a case that never started after a subtask cutoff.
 	VerdictSkipped Verdict = "skipped"
 	// VerdictUnknownError ("UKE") accompanies a dead letter when the job was
 	// too malformed to grade: the API gets a terminal result immediately
@@ -165,7 +164,7 @@ type SourceSpec struct {
 // TestCase references input and answer files by table id. Both are optional;
 // a missing reference is an empty input/answer. Array order defines stable case
 // numbers, not execution order. Group supports fair case scheduling; Scoring
-// and DependsOn describe API scoring and never gate execution. Limits optionally
+// and DependsOn allow cutoff before a case starts. Limits optionally
 // overrides the job-level limits with the group's time/memory.
 type TestCase struct {
 	// Empty means this output-only answer file was never submitted. Grade WA;
@@ -562,8 +561,8 @@ func (j Job) validateTests() error {
 			return fmt.Errorf("tests[%d].depends_on must not exceed %d entries", i, MaxDependencies)
 		}
 		for _, dep := range test.DependsOn {
-			if dep <= 0 || dep == test.Group {
-				return fmt.Errorf("tests[%d].depends_on entries must be positive and not self-referencing", i)
+			if dep <= 0 {
+				return fmt.Errorf("tests[%d].depends_on entries must be positive", i)
 			}
 		}
 		if test.Limits != nil {

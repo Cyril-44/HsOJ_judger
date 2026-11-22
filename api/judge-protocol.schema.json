@@ -273,7 +273,7 @@
             "sum",
             "min"
           ],
-          "description": "Group aggregation metadata (sum or minimum percentage). Every case executes independently; only the API applies subtask scoring."
+          "description": "Group aggregation mode. A judged 0% case in a min group permits the worker to skip cases that have not started. The API computes the final score."
         },
         "depends_on": {
           "type": "array",
@@ -281,7 +281,7 @@
             "type": "integer",
             "minimum": 1
           },
-          "description": "Group ordinals used by API scoring. An unsatisfied dependency makes the dependent subtask score zero, without delaying or skipping its cases in the worker."
+          "description": "Prerequisite group ordinals. Each prerequisite case must be accepted with 100%. Workers may skip unstarted cases after a confirmed failure. An unresolved prerequisite does not delay execution."
         },
         "record_interaction": {
           "type": "boolean",
