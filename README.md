@@ -22,7 +22,7 @@ sudo systemctl restart hsoj-judge.service
 
 ## 快速开始
 
-运行环境：Linux（支持 openat2）、Go 1.26.10+、Redis、isolate，以及所需语言的编译器或解释器。
+运行环境：Linux（支持 openat2）、Go 1.26.11+、Redis、isolate，以及所需语言的编译器或解释器。
 
 在项目根目录执行：
 
