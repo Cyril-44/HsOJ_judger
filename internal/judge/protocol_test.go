@@ -62,6 +62,37 @@ func TestValidateAcceptsAllProblemTypes(t *testing.T) {
 	}
 }
 
+func TestRunOnlyValidation(t *testing.T) {
+	job := validJob(ProblemTraditional)
+	job.RunOnly = true
+	job.Tests[0].Answer = ""
+	if err := job.Validate(); err != nil {
+		t.Fatalf("valid run-only job: %v", err)
+	}
+	for name, change := range map[string]func(*Job){
+		"wrong problem type": func(j *Job) { j.ProblemType = ProblemInteractive },
+		"multiple cases":     func(j *Job) { j.Tests = append(j.Tests, j.Tests[0]) },
+		"answer reference":   func(j *Job) { j.Tests[0].Answer = validJob(ProblemTraditional).Tests[0].Answer },
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := job
+			invalid.Tests = append([]TestCase(nil), job.Tests...)
+			change(&invalid)
+			if err := invalid.Validate(); err == nil {
+				t.Fatal("accepted invalid run-only job")
+			}
+		})
+	}
+	payload, err := json.Marshal(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Parse(payload)
+	if err != nil || !decoded.RunOnly {
+		t.Fatalf("run_only wire round-trip: job=%+v err=%v", decoded, err)
+	}
+}
+
 func TestOutputOnlyValidatesPerTestSubmittedFiles(t *testing.T) {
 	missing := validJob(ProblemOutputOnly)
 	missing.Tests[0].Submission = ""

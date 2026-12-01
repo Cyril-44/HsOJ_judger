@@ -46,16 +46,19 @@ func (TraditionalExecutor) Execute(ctx context.Context, request Request) judge.J
 	defer build.Cleanup()
 	request.report(judge.ProgressCompiled, -1, nil)
 
-	checkerPlan, err := prepareChecker(ctx, request)
-	if err != nil {
-		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, err.Error()), start, time.Now())
-	}
-	if checkerPlan.build != nil {
-		defer checkerPlan.build.Cleanup()
+	var plan *checkerPlan
+	if !job.RunOnly {
+		plan, err = prepareChecker(ctx, request)
+		if err != nil {
+			return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, err.Error()), start, time.Now())
+		}
+		if plan.build != nil {
+			defer plan.build.Cleanup()
+		}
 	}
 
 	results := runCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
-		return runTraditionalCase(ctx, request, index, build, checkerPlan)
+		return runTraditionalCase(ctx, request, index, build, plan)
 	})
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }
@@ -196,8 +199,10 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 			return base
 		}
 	}
-	if err := stageCaseFile(ctx, request, test.Answer, judge.FileAnswer, answer, "answer"); err != nil {
-		return fetchCaseFailure(base, err)
+	if !job.RunOnly {
+		if err := stageCaseFile(ctx, request, test.Answer, judge.FileAnswer, answer, "answer"); err != nil {
+			return fetchCaseFailure(base, err)
+		}
 	}
 	program, args, err := stageProgram(build, caseDir)
 	if err != nil {
@@ -249,6 +254,10 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	verdict, message := classifyExecution(result, stderrPath)
 	base.Verdict, base.Message = verdict, message
 	if verdict != judge.VerdictAccepted {
+		return finish()
+	}
+	if job.RunOnly {
+		base.Score = 100
 		return finish()
 	}
 	if fileIOMissing {

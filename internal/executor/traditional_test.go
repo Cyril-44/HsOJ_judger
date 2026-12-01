@@ -76,6 +76,37 @@ func TestTraditionalAcceptedAndWrongAnswer(t *testing.T) {
 	}
 }
 
+func TestTraditionalRunOnlyAndExplicitEmptyAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, answer string
+		runOnly              bool
+		want                 judge.Verdict
+	}{
+		{name: "run only ignores output", source: "print(3)\n", runOnly: true, want: judge.VerdictAccepted},
+		{name: "normal answer accepted", source: "print(3)\n", answer: "3", want: judge.VerdictAccepted},
+		{name: "normal wrong answer", source: "print(4)\n", answer: "3", want: judge.VerdictWrongAnswer},
+		{name: "explicit empty answer remains graded", source: "print(3)\n", want: judge.VerdictWrongAnswer, runOnly: false},
+		{name: "blank run only output", source: "pass\n", runOnly: true, want: judge.VerdictAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newJobBuilder(judge.ProblemTraditional, "python")
+			b.source([]byte(tc.source))
+			b.testCase("case-1", "", tc.answer)
+			if tc.name == "explicit empty answer remains graded" {
+				b.job.Tests[0].Answer = b.addFile(judge.FileAnswer, nil)
+			}
+			b.job.RunOnly = tc.runOnly
+			got := runRequest(t, b.job2(), b.store)
+			if got.Verdict != tc.want {
+				t.Fatalf("verdict=%v case=%+v", got.Verdict, got.CaseResults)
+			}
+			if tc.runOnly && got.CaseResults[0].Score != 100 {
+				t.Fatalf("run-only score=%d", got.CaseResults[0].Score)
+			}
+		})
+	}
+}
+
 func TestTraditionalDefaultCheckerIgnoresTrailing(t *testing.T) {
 	b := newJobBuilder(judge.ProblemTraditional, "python")
 	b.source([]byte("print('42')\n"))
@@ -112,6 +143,19 @@ func TestTraditionalOutputLimit(t *testing.T) {
 	b := newJobBuilder(judge.ProblemTraditional, "python")
 	b.source([]byte(`print("x" * 100, end="")`))
 	b.testCase("case-1", "", "")
+	b.job.Limits.OutputBytes = 16
+	got := runRequest(t, b.job2(), b.store)
+	if got.Verdict != judge.VerdictOutputLimit {
+		t.Fatalf("verdict=%v cases=%+v", got.Verdict, got.CaseResults)
+	}
+}
+
+func TestTraditionalRunOnlyFileIOOutputLimit(t *testing.T) {
+	b := newJobBuilder(judge.ProblemTraditional, "python")
+	b.source([]byte("open('answer.out', 'w').write('x' * 100)\n"))
+	b.testCase("case-1", "", "")
+	b.job.RunOnly = true
+	b.job.Config.FileIO = &judge.FileIOConfig{Input: "input.in", Output: "answer.out"}
 	b.job.Limits.OutputBytes = 16
 	got := runRequest(t, b.job2(), b.store)
 	if got.Verdict != judge.VerdictOutputLimit {

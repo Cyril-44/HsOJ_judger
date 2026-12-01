@@ -177,6 +177,8 @@ int main(int argc, char** argv) {
                 source = 'class Helper { static int answer(){java.util.Scanner s=new java.util.Scanner(System.in);return s.nextInt()+s.nextInt();} }\npublic class Main { public static void main(String[] args) { if (!System.getProperty("java.specification.version").equals("' + actual_version + '")) throw new RuntimeException("wrong JVM"); System.out.println(Helper.answer()); } }'
                 matrix.append(("java", "accepted", source, "default", version))
             matrix.extend([
+                ("python", "accepted", "a,b=map(int,input().split()); print(a+b)", "ide-run-only"),
+                ("python", "wrong_answer", "a,b=map(int,input().split()); print(a+b)", "ide-empty-answer"),
                 ("pascal", "accepted", "program Main; var a,b:longint; begin readln(a,b); writeln(a+b); end.", "default", "fpc"),
                 ("python", "accepted", "import sys; assert sys.version_info.major == 3; print(42)", "default", "3"),
                 ("go", "accepted", 'package main\nimport ("fmt"; "os"; "syscall")\nfunc main(){f,e:=os.Create("lock"); if e!=nil {panic(e)}; if syscall.Flock(int(f.Fd()),syscall.LOCK_EX|syscall.LOCK_NB)!=syscall.ENOSYS {panic("runtime file locks enabled")}; var a,b int;fmt.Scan(&a,&b);fmt.Println(a+b)}', "default", ""),
@@ -198,8 +200,10 @@ int main(int argc, char** argv) {
                 mode = fixture[3] if len(fixture) >= 4 else "default"
                 version = fixture[4] if len(fixture) >= 5 else ""
                 files = []
-                for kind, content in (("source", source), ("input", "" if mode == "testlib-empty" else "19 23\n"),
-                                      ("answer", "" if mode == "testlib-empty" else "42\n")):
+                ide_fixture = mode in ("ide-run-only", "ide-empty-answer")
+                input_text = "1 2\n" if ide_fixture else "" if mode == "testlib-empty" else "19 23\n"
+                answer_text = "" if mode in ("testlib-empty", "ide-empty-answer") else "42\n"
+                for kind, content in (("source", source), ("input", input_text), ("answer", answer_text)):
                     key, data = str(uuid.uuid4()), content.encode()
                     objects[key] = data
                     files.append(dict(id=key, object_key=key, kind=kind, bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
@@ -213,6 +217,9 @@ int main(int argc, char** argv) {
                            sources=[dict(role="main", file_id=files[0]["id"])],
                            tests=[dict(case_id="sum", input=files[1]["id"], answer=files[2]["id"])],
                            limits=dict(cpu_ms=200, wall_ms=1000, memory_bytes=128 << 20, output_bytes=4096, processes=1), config={})
+                if mode == "ide-run-only":
+                    job["run_only"] = True
+                    job["tests"][0].pop("answer")
                 if mode.startswith("testlib"):
                     key, data = str(uuid.uuid4()), checker_source.encode()
                     objects[key] = data
@@ -255,6 +262,8 @@ int main(int argc, char** argv) {
                 if actual != verdict:
                     raise RuntimeError("Unexpected fixture verdict: " + identity + " expected=" + verdict + " actual=" + actual)
                 mode = modes[identity]
+                if mode in ("ide-run-only", "ide-empty-answer") and results[identity]["case_results"][0].get("output") != "3\n":
+                    raise RuntimeError("Run-only output was not retained")
                 if mode.startswith("interactive"):
                     case = results[identity]["case_results"][0]
                     if mode == "interactive-no-record":

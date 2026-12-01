@@ -285,7 +285,10 @@ type Job struct {
 	Attempt      int    `json:"attempt"`
 	ProblemID    string `json:"problem_id,omitempty"`
 	ProblemType  string `json:"problem_type"`
-	Language     string `json:"language,omitempty"`
+	// RunOnly executes a traditional submission without checking its output.
+	// It is reserved for a single test case with no answer file.
+	RunOnly  bool   `json:"run_only,omitempty"`
+	Language string `json:"language,omitempty"`
 	// LanguageVersion selects a catalog standard/toolchain: C++ 11/14/17/20/23,
 	// C 11/17, Java 8/11/17/21/25, Python 3, or Pascal fpc.
 	LanguageVersion string `json:"language_version,omitempty"`
@@ -669,6 +672,17 @@ func (j Job) validateConfig() error {
 }
 
 func (j Job) validateByProblem() error {
+	if j.RunOnly {
+		if j.ProblemType != ProblemTraditional {
+			return errors.New("run_only is only valid for traditional problems")
+		}
+		if len(j.Tests) != 1 {
+			return errors.New("run_only requires exactly one test case")
+		}
+		if j.Tests[0].Answer != "" {
+			return errors.New("run_only must not include an answer file")
+		}
+	}
 	switch j.ProblemType {
 	case ProblemTraditional:
 		if err := j.requireSources(1, RoleMain); err != nil {

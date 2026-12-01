@@ -397,6 +397,10 @@
             "output_only"
           ]
         },
+        "run_only": {
+          "type": "boolean",
+          "description": "Traditional IDE run without answer checking; requires exactly one test with no answer file."
+        },
         "language": {
           "type": "string",
           "enum": [
