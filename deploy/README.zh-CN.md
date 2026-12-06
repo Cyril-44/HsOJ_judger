@@ -12,12 +12,13 @@
 
 API 支持带账户密码的 `redis://`，以及校验证书的 `rediss://`；解析失败不打印连接密码。本机 Redis 仍仅在回环地址提供服务。
 
-### 启用上传实时进度
+### 启用上传实时进度与聊天通知频道
 
-若已有主机上的 API 收到 `NOPERM`（`hsoj:upload:*`），可运行此维护脚本。它从 root-only `/etc/hsoj/redis-admin.env` 读取现有管理员密码（JSON 字符串格式），只向 `hsoj-api` 增加上传频道 selector，验证允许/拒绝边界后执行 `ACL SAVE`；不改动其他账户或密码：
+若已有主机上的 API 收到 `NOPERM`（`hsoj:upload:*` 或 `hsoj:chat:*`），可分别运行以下维护脚本。它们从 root-only `/etc/hsoj/redis-admin.env` 读取现有管理员密码（JSON 字符串格式），只向 `hsoj-api` 增加对应频道 selector，验证允许/拒绝边界后执行 `ACL SAVE`；不改动其他账户或密码：
 
 ```bash
 sudo python3 /home/cyril/HsOJ/judger/deploy/enable-upload-progress.py
+sudo python3 /home/cyril/HsOJ/judger/deploy/enable-chat-pubsub.py
 ```
 
 私人部署包已准备在 `/home/cyril/.local/share/hsoj-maintenance/hardening-2026-10-14`，目录 `0700`，凭据文件 `0600`。密码随机生成；不要提交或展示这些文件。MinIO 维护工具使用独立 Go 模块，不增加 Worker 的管理 SDK 依赖，也不会下载或替换 MinIO server。

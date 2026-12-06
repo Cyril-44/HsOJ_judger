@@ -128,18 +128,27 @@ func TestDeploymentACLAllowsDeliveryAndLimitsEachIdentity(t *testing.T) {
 	if err := api.XAdd(ctx, &redis.XAddArgs{Stream: stream.ResultStream, Values: map[string]any{"payload": "{}"}}).Err(); err == nil {
 		t.Fatal("API can forge worker results")
 	}
-	for _, command := range [][]any{{"PUBLISH", "hsoj:upload:session-1", "progress"}, {"SUBSCRIBE", "hsoj:upload:session-1"}, {"UNSUBSCRIBE", "hsoj:upload:session-1"}} {
+	for _, command := range [][]any{
+		{"PUBLISH", "hsoj:upload:session-1", "progress"},
+		{"SUBSCRIBE", "hsoj:upload:session-1"},
+		{"UNSUBSCRIBE", "hsoj:upload:session-1"},
+		{"PUBLISH", "hsoj:chat:hsoj:user-1", "notice"},
+		{"SUBSCRIBE", "hsoj:chat:hsoj:user-1"},
+		{"UNSUBSCRIBE", "hsoj:chat:hsoj:user-1"},
+	} {
 		if err := api.Do(ctx, command...).Err(); err != nil {
-			t.Fatalf("API upload channel permission %v: %v", command, err)
+			t.Fatalf("API pub/sub channel permission %v: %v", command, err)
 		}
 	}
-	for _, channel := range []string{"other:upload:session-1", "hsoj:other:upload:session-1"} {
+	for _, channel := range []string{"other:upload:session-1", "hsoj:other:upload:session-1", "other:chat:user-1"} {
 		if err := api.Do(ctx, "PUBLISH", channel, "progress").Err(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
 			t.Fatalf("API publish to unrelated channel %q: %v", channel, err)
 		}
 	}
-	if err := worker.Do(ctx, "PUBLISH", "hsoj:upload:session-1", "progress").Err(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
-		t.Fatalf("worker published upload progress: %v", err)
+	for _, channel := range []string{"hsoj:upload:session-1", "hsoj:chat:hsoj:user-1"} {
+		if err := worker.Do(ctx, "PUBLISH", channel, "progress").Err(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+			t.Fatalf("worker published restricted channel %q: %v", channel, err)
+		}
 	}
 	if err := operator.Do(ctx, "ACL", "SETUSER", "default", "reset", "off").Err(); err != nil {
 		t.Fatal(err)
