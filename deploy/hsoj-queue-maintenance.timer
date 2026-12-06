@@ -1,0 +1,11 @@
+[Unit]
+Description=Per-minute bounded HsOJ Redis stream maintenance
+
+[Timer]
+OnBootSec=1m
+OnUnitInactiveSec=1m
+RandomizedDelaySec=15s
+Unit=hsoj-queue-maintenance.service
+
+[Install]
+WantedBy=timers.target

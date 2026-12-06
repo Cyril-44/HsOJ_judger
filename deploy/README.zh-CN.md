@@ -21,6 +21,37 @@ sudo python3 /home/cyril/HsOJ/judger/deploy/enable-upload-progress.py
 sudo python3 /home/cyril/HsOJ/judger/deploy/enable-chat-pubsub.py
 ```
 
+### 受限的 Redis 流维护
+
+`maintain-queue-streams.py` 仅检查并维护配置的 jobs/results 流（默认 `oj:judge:jobs`、`oj:judge:results`），期望组分别为 `judge-workers`、`backend-results`。默认只输出流长度、组状态和安全 MINID，不修改数据；`--apply` 才执行裁剪。脚本逐个检查流中的所有消费组，以最小 `last-delivered-id` 和所有组的最早 pending ID 作为边界；若边界及之前没有 pending 项，MINID 会推进到边界的精确后继，以便清除最后一个已确认条目。Lua 使用十进制字符串递增 Stream ID，避免 64 位 ID 精度损失；每次最多处理 1000 个条目，单次运行最多 5 秒，后续由 systemd 定时重试。pending 项和未读项始终保留，其他 Redis 键不动。输出中的 `safe_minid` 是本次 MINID 截止值；没有流或缺少期望消费组时跳过。
+
+**现存历史结果需先完成离线恢复协调。恢复完成前，不要传 `--apply`，也不要启用 timer。** 可先用 dry-run 查看待维护边界，不会传输或打印流条目负载：
+
+```bash
+sudo python3 /home/cyril/HsOJ/judger/deploy/maintain-queue-streams.py \
+  --host 127.0.0.1 --port 6379 --user hsoj-queue-maintenance \
+  --password-file /etc/hsoj/queue-maintenance.password
+```
+
+现有主机部署时，将 `maintain-queue-streams.py` 与 `trim-acknowledged-stream.lua` 一同安装到 `/usr/local/libexec/hsoj/`，安装 `hsoj-queue-maintenance.service` 和 `.timer` 到 `/etc/systemd/system/`。Redis 要有独立账户 `hsoj-queue-maintenance`，其 ACL key selector 仅为 `~oj:judge:jobs ~oj:judge:results`（名称变更时以真实配置替换），命令仅需 `+exists +xlen +xinfo|groups +xpending +xtrim +eval +hello +client|setinfo`。本工具的 dry-run 也会用 `EVAL` 执行只读元数据检查；它不会调用 `XTRIM`。不要给 `hsoj-api` 或 `hsoj-judge` 增加 `XTRIM`、`XDEL` 或维护身份的凭据。密码用独立随机凭据，ACL 仅保存其哈希；以 root 创建 `/etc/hsoj/queue-maintenance.password`（单行明文、权限 `0600`、root 所有），systemd 通过 `LoadCredential` 将其安全传入 CLI。手动运行可传 `--password-file`，或让 `REDISCLI_AUTH` 随进程环境继承；密码不放在 unit 参数中，也不写入日志。
+
+确认凭据和 ACL 可用后，可以先手动启动一次服务检查结果；它会实际裁剪，因此仍须在离线恢复完成后执行。确认维护窗口与结果后启用每分钟 timer：
+
+```bash
+sudo install -d -o root -g root -m 0755 /usr/local/libexec/hsoj
+sudo test -e /etc/hsoj/queue-maintenance.password || sudo install -o root -g root -m 0600 /dev/null /etc/hsoj/queue-maintenance.password
+sudoedit /etc/hsoj/queue-maintenance.password
+sudo install -o root -g root -m 0644 /home/cyril/HsOJ/judger/deploy/maintain-queue-streams.py /usr/local/libexec/hsoj/maintain-queue-streams.py
+sudo install -o root -g root -m 0644 /home/cyril/HsOJ/judger/deploy/trim-acknowledged-stream.lua /usr/local/libexec/hsoj/trim-acknowledged-stream.lua
+sudo install -o root -g root -m 0644 /home/cyril/HsOJ/judger/deploy/hsoj-queue-maintenance.service /etc/systemd/system/
+sudo install -o root -g root -m 0644 /home/cyril/HsOJ/judger/deploy/hsoj-queue-maintenance.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start hsoj-queue-maintenance.service
+sudo systemctl enable --now hsoj-queue-maintenance.timer
+```
+
+查看最近一次的条目计数与跳过原因：`journalctl -u hsoj-queue-maintenance.service`。如果流名称不同，手动 CLI 支持 `--jobs-stream`、`--results-stream`，并据此收紧 ACL；systemd unit 参数应同步修改。不要用 `redis-cli MONITOR` 或读取流负载来验证维护。
+
 私人部署包已准备在 `/home/cyril/.local/share/hsoj-maintenance/hardening-2026-10-14`，目录 `0700`，凭据文件 `0600`。密码随机生成；不要提交或展示这些文件。MinIO 维护工具使用独立 Go 模块，不增加 Worker 的管理 SDK 依赖，也不会下载或替换 MinIO server。
 
 ## 实时评测与并行配置

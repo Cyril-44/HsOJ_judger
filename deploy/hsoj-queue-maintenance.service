@@ -1,0 +1,25 @@
+[Unit]
+Description=Bounded HsOJ acknowledged Redis stream maintenance
+After=redis-server.service
+Wants=redis-server.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=20s
+DynamicUser=yes
+LoadCredential=redis-password:/etc/hsoj/queue-maintenance.password
+ExecStart=/usr/bin/python3 /usr/local/libexec/hsoj/maintain-queue-streams.py --host=127.0.0.1 --port=6379 --user=hsoj-queue-maintenance --password-file=%d/redis-password --apply --limit=1000 --max-seconds=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
