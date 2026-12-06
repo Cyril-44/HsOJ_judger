@@ -294,11 +294,20 @@ func stageCaseFile(ctx context.Context, request Request, fileID, kind, destinati
 	if fileID == "" {
 		return os.WriteFile(destination, nil, 0644)
 	}
-	path, err := request.Files.Path(ctx, fileID, kind, name)
+	if !safeBaseName(name) {
+		return fmt.Errorf("unsafe staged file name %q", name)
+	}
+	entry, err := request.Files.Entry(fileID, kind)
 	if err != nil {
+		return fmt.Errorf("%w: %v", errPath, err)
+	}
+	// Test data lives only in the case directory, which is removed when that
+	// case is complete. The loader still verifies the object before publishing
+	// it at destination, avoiding a job-lifetime cache plus a second copy.
+	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
 		return err
 	}
-	return copyFileSimple(path, destination)
+	return request.Files.Loader.Load(ctx, request.Files.Job.Storage, entry, destination)
 }
 
 func fetchCaseFailure(base judge.CaseResult, err error) judge.CaseResult {
