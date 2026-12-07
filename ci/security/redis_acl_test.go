@@ -66,6 +66,25 @@ func TestDeploymentACLAllowsDeliveryAndLimitsEachIdentity(t *testing.T) {
 	if _, err := worker.ZRevRangeByScore(ctx, "oj:judge:workers", &redis.ZRangeBy{Max: "+inf", Min: "-inf"}).Result(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
 		t.Fatalf("worker can read heartbeat set: %v", err)
 	}
+	terminatedJobID := "acl-terminated-job"
+	if err := api.SAdd(ctx, stream.TerminatedJobsKey, terminatedJobID).Err(); err != nil {
+		t.Fatalf("API termination marker write: %v", err)
+	}
+	if found, err := worker.SIsMember(ctx, stream.TerminatedJobsKey, terminatedJobID).Result(); err != nil || !found {
+		t.Fatalf("worker termination marker lookup: found=%v err=%v", found, err)
+	}
+	if _, err := api.SIsMember(ctx, stream.TerminatedJobsKey, terminatedJobID).Result(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+		t.Fatalf("API can read termination markers: %v", err)
+	}
+	if err := worker.SAdd(ctx, stream.TerminatedJobsKey, "forged").Err(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+		t.Fatalf("worker can write termination markers: %v", err)
+	}
+	if err := api.SAdd(ctx, stream.TerminatedJobsKey+":other", terminatedJobID).Err(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+		t.Fatalf("API can write a different termination namespace: %v", err)
+	}
+	if _, err := worker.SIsMember(ctx, stream.TerminatedJobsKey+":other", terminatedJobID).Result(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+		t.Fatalf("worker can read a different termination namespace: %v", err)
+	}
 	if err := worker.XGroupCreateMkStream(ctx, stream.JobStream, stream.JobGroup, "0-0").Err(); err != nil {
 		t.Fatal(err)
 	}
