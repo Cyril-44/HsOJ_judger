@@ -48,6 +48,24 @@ func TestDeploymentACLAllowsDeliveryAndLimitsEachIdentity(t *testing.T) {
 		return c
 	}
 	api, worker, operator := client("hsoj-api"), client("hsoj-judge"), client("hsoj-admin")
+	if err := worker.ZAdd(ctx, "oj:judge:workers", redis.Z{Score: float64(time.Now().UnixMilli()), Member: `{"id":"acl-fixture"}`}).Err(); err != nil {
+		t.Fatalf("worker heartbeat write: %v", err)
+	}
+	if err := worker.ZRemRangeByScore(ctx, "oj:judge:workers", "-inf", "0").Err(); err != nil {
+		t.Fatalf("worker heartbeat cleanup: %v", err)
+	}
+	if err := worker.Expire(ctx, "oj:judge:workers", 2*time.Minute).Err(); err != nil {
+		t.Fatalf("worker heartbeat expiry: %v", err)
+	}
+	if _, err := api.ZRevRangeByScore(ctx, "oj:judge:workers", &redis.ZRangeBy{Max: "+inf", Min: "-inf", Count: 10}).Result(); err != nil {
+		t.Fatalf("API heartbeat read: %v", err)
+	}
+	if err := api.ZAdd(ctx, "oj:judge:workers", redis.Z{Score: 0, Member: "forged"}).Err(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+		t.Fatalf("API can write worker heartbeat: %v", err)
+	}
+	if _, err := worker.ZRevRangeByScore(ctx, "oj:judge:workers", &redis.ZRangeBy{Max: "+inf", Min: "-inf"}).Result(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+		t.Fatalf("worker can read heartbeat set: %v", err)
+	}
 	if err := worker.XGroupCreateMkStream(ctx, stream.JobStream, stream.JobGroup, "0-0").Err(); err != nil {
 		t.Fatal(err)
 	}

@@ -16,6 +16,9 @@ import (
 )
 
 var ErrPublisherRequired = errors.New("result publisher is required")
+var errAdminTerminated = errors.New("terminated by admin")
+
+const terminationPollInterval = 2 * time.Second
 
 type Reclaimer interface {
 	// Reclaim returns at most one message, after an intake slot is reserved.
@@ -55,6 +58,9 @@ type Worker struct {
 	PublishRetries int
 	ReclaimEvery   time.Duration
 	MetricsEvery   time.Duration
+	// TerminationLookup checks the durable administrative termination set.
+	// It is optional for isolated tests; production wiring always supplies it.
+	TerminationLookup func(context.Context, string) (bool, error)
 }
 
 func (w *Worker) Run(ctx context.Context) error {
@@ -244,6 +250,28 @@ func (w *Worker) Process(ctx context.Context, message stream.Message) error {
 		w.Logger.Error("invalid job moved to dead letter", "message_id", message.ID)
 		return nil
 	}
+	if w.TerminationLookup != nil {
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		terminated, checkErr := w.TerminationLookup(checkCtx, job.JobID)
+		cancel()
+		if checkErr != nil {
+			return fmt.Errorf("termination lookup failed: %w", checkErr)
+		}
+		if terminated {
+			result := adminTerminatedResult(job)
+			if err := w.publishResult(ctx, message, job, result); err != nil {
+				w.Metrics.PublishFails.Add(1)
+				return fmt.Errorf("result publish failed: %w", err)
+			}
+			if err := w.Consumer.Ack(ctx, message); err != nil {
+				return fmt.Errorf("ack failed: %w", err)
+			}
+			w.Metrics.Jobs.Add(1)
+			w.Metrics.SystemErrors.Add(1)
+			w.Logger.Info("job terminated by admin", "job_id", job.JobID, "run_id", job.RunID, "attempt", job.Attempt)
+			return nil
+		}
+	}
 
 	service := w.Service
 	if publisher, ok := w.Publisher.(ProgressPublisher); ok {
@@ -261,9 +289,63 @@ func (w *Worker) Process(ctx context.Context, message stream.Message) error {
 			}
 		}
 	}
-	result := service.Judge(ctx, job)
+	execCtx, cancelExec := context.WithCancelCause(ctx)
+	defer cancelExec(nil)
+	stopPoll := make(chan struct{})
+	var pollDone chan struct{}
+	if w.TerminationLookup != nil {
+		pollDone = make(chan struct{})
+		go func() {
+			defer close(pollDone)
+			ticker := time.NewTicker(terminationPollInterval)
+			defer ticker.Stop()
+			lookupErrorLogged := false
+			for {
+				select {
+				case <-execCtx.Done():
+					return
+				case <-stopPoll:
+					return
+				case <-ticker.C:
+					checkCtx, cancel := context.WithTimeout(execCtx, 2*time.Second)
+					terminated, checkErr := w.TerminationLookup(checkCtx, job.JobID)
+					cancel()
+					if checkErr != nil {
+						if !lookupErrorLogged && execCtx.Err() == nil {
+							w.Logger.Error("termination status check failed", "job_id", job.JobID, "error", checkErr)
+							lookupErrorLogged = true
+						}
+						continue
+					}
+					lookupErrorLogged = false
+					if terminated {
+						cancelExec(errAdminTerminated)
+						return
+					}
+				}
+			}
+		}()
+	}
+	result := service.Judge(execCtx, job)
+	close(stopPoll)
+	if pollDone != nil {
+		<-pollDone
+	}
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
+	}
+	if errors.Is(context.Cause(execCtx), errAdminTerminated) {
+		result = adminTerminatedResult(job)
+	} else if w.TerminationLookup != nil {
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		terminated, checkErr := w.TerminationLookup(checkCtx, job.JobID)
+		cancel()
+		if checkErr != nil {
+			return fmt.Errorf("termination lookup failed: %w", checkErr)
+		}
+		if terminated {
+			result = adminTerminatedResult(job)
+		}
 	}
 	if err := w.publishResult(ctx, message, job, result); err != nil {
 		w.Metrics.PublishFails.Add(1)
@@ -295,6 +377,16 @@ func (w *Worker) Process(ctx context.Context, message stream.Message) error {
 		"attempt", job.Attempt, "verdict", result.Verdict, "score", result.Score,
 		"elapsed_ms", time.Since(started).Milliseconds())
 	return nil
+}
+
+func adminTerminatedResult(job judge.Job) judge.JobResult {
+	now := time.Now()
+	return judge.JobResult{
+		JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt,
+		SubmissionID: job.SubmissionID, ProblemID: job.ProblemID,
+		Verdict: judge.VerdictSystemError, Message: "terminated by admin",
+		CaseResults: []judge.CaseResult{}, StartedAt: now, FinishedAt: now,
+	}
 }
 
 func (w *Worker) deadLetter(ctx context.Context, reason string, message stream.Message) error {

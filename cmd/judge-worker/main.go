@@ -159,7 +159,7 @@ func main() {
 		ClaimAfter: envDuration("JUDGE_CLAIM_AFTER", time.Minute),
 	}
 	worker := runtime.Worker{
-		Consumer: consumer,
+		Consumer: consumer, TerminationLookup: (stream.TerminationLookup{Client: client}).Terminated,
 		Publisher: stream.RedisPublisher{
 			Client: client, Stream: resultStream,
 			Idempotency: envOr("JUDGE_RESULT_IDEMPOTENCY_PREFIX", "oj:idempotency:judge-result"),
@@ -172,6 +172,8 @@ func main() {
 	}
 	logger.Info("judge worker started", "cpus", cpus, "parallel_cases", maxConcurrent, "sandbox", sandboxName,
 		"consumer", consumerName, "schema_version", judge.SchemaVersion, "max_memory_bytes", service.MaxMemoryBytes)
+	heartbeat := newWorkerHeartbeat(consumerName, cpus, maxConcurrent, sandboxName, service, time.Now())
+	go runWorkerHeartbeat(ctx, client, heartbeat, logger)
 	if err := worker.Run(ctx); err != nil {
 		logger.Error("judge worker stopped", "error", err)
 		os.Exit(1)

@@ -33,6 +33,94 @@ func TestProcessPublishesThenAcks(t *testing.T) {
 	}
 }
 
+func TestProcessAdminTerminationBeforeExecutionPublishesEmptySystemError(t *testing.T) {
+	job := outputOnlyJob()
+	message := jobMessage(t, job)
+	consumer := &fakeConsumer{}
+	publisher := &fakePublisher{}
+	worker := testWorker(t, consumer, publisher)
+	worker.TerminationLookup = func(context.Context, string) (bool, error) { return true, nil }
+	if err := worker.Process(context.Background(), message); err != nil {
+		t.Fatal(err)
+	}
+	if len(publisher.results) != 1 || len(consumer.acked) != 1 {
+		t.Fatalf("results=%d acked=%v", len(publisher.results), consumer.acked)
+	}
+	result := publisher.results[0]
+	if err := result.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if result.JobID != job.JobID || result.RunID != job.RunID || result.Attempt != job.Attempt ||
+		result.SubmissionID != job.SubmissionID || result.ProblemID != job.ProblemID ||
+		result.Verdict != judge.VerdictSystemError || result.Message != "terminated by admin" ||
+		result.CaseCount != 0 || len(result.CaseResults) != 0 || result.CompileFile != nil {
+		t.Fatalf("unexpected termination result: %+v", result)
+	}
+}
+
+func TestProcessTerminationLookupErrorLeavesJobUnacked(t *testing.T) {
+	job := outputOnlyJob()
+	message := jobMessage(t, job)
+	consumer := &fakeConsumer{}
+	publisher := &fakePublisher{}
+	worker := testWorker(t, consumer, publisher)
+	worker.TerminationLookup = func(context.Context, string) (bool, error) { return false, errors.New("redis unavailable") }
+	if err := worker.Process(context.Background(), message); err == nil {
+		t.Fatal("expected lookup failure")
+	}
+	if len(publisher.results) != 0 || len(consumer.acked) != 0 {
+		t.Fatalf("results=%d acked=%v", len(publisher.results), consumer.acked)
+	}
+}
+
+func TestProcessAdminTerminationCancelsRunningExecution(t *testing.T) {
+	job := outputOnlyJob()
+	message := jobMessage(t, job)
+	consumer := &fakeConsumer{}
+	publisher := &fakePublisher{}
+	worker := testWorker(t, consumer, publisher)
+	started := make(chan struct{})
+	registry := executor.NewRegistry()
+	if err := registry.Register(waitForCancellationExecutor{started: started}); err != nil {
+		t.Fatal(err)
+	}
+	worker.Service.Executors = registry
+	checks := 0
+	worker.TerminationLookup = func(context.Context, string) (bool, error) {
+		checks++
+		return checks > 1, nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- worker.Process(context.Background(), message) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("execution did not start")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("execution was not canceled after termination marker appeared")
+	}
+	if len(publisher.results) != 1 || publisher.results[0].Message != "terminated by admin" || len(consumer.acked) != 1 {
+		t.Fatalf("results=%+v acked=%v", publisher.results, consumer.acked)
+	}
+}
+
+type waitForCancellationExecutor struct{ started chan struct{} }
+
+func (e waitForCancellationExecutor) Kind() string { return judge.ProblemOutputOnly }
+
+func (e waitForCancellationExecutor) Execute(ctx context.Context, request executor.Request) judge.JobResult {
+	close(e.started)
+	<-ctx.Done()
+	return judge.JobResult{JobID: request.Job.JobID, RunID: request.Job.RunID, Attempt: request.Job.Attempt,
+		Verdict: judge.VerdictSystemError, CaseResults: []judge.CaseResult{}, StartedAt: time.Now(), FinishedAt: time.Now()}
+}
+
 func TestMalformedMessageUsesDeadLetterBeforeAck(t *testing.T) {
 	consumer := &fakeConsumer{messages: []stream.Message{{ID: "bad", Body: []byte(`{}`)}}}
 	publisher := &fakePublisher{}

@@ -21,6 +21,20 @@ sudo python3 /home/cyril/HsOJ/judger/deploy/enable-upload-progress.py
 sudo python3 /home/cyril/HsOJ/judger/deploy/enable-chat-pubsub.py
 ```
 
+### 启用评测 Worker 状态与终止标记权限
+
+若现有部署的 API 或 Worker 在 `oj:judge:workers`、`oj:judge:terminated` 上收到 `NOPERM`，可先以 root-only `/etc/hsoj/redis-admin.env` 中的管理员凭据预览：
+
+```bash
+sudo python3 /home/cyril/HsOJ/judger/deploy/enable-judge-operations.py
+```
+
+默认只运行 ACL DRYRUN 并显示将补充的 selector。确认输出后，显式传 `--apply` 才会向 `hsoj-api` 增加读取 Worker 状态和写终止标记权限，向 `hsoj-judge` 增加维护 Worker 状态集合与查询终止标记权限；随后检查跨角色、其他命名空间、`XDEL` 和 `FLUSH` 仍被拒绝，并执行 `ACL SAVE`。脚本要求 Redis 的 ACL 文件路径为 `/etc/redis/hsoj-users.acl`，不更改账户、密码或键数据。Worker 状态集合 TTL 为 2 分钟；不需要 `ZREM` 权限。
+
+```bash
+sudo python3 /home/cyril/HsOJ/judger/deploy/enable-judge-operations.py --apply
+```
+
 ### 受限的 Redis 流维护
 
 `maintain-queue-streams.py` 仅检查并维护配置的 jobs/results 流（默认 `oj:judge:jobs`、`oj:judge:results`），期望组分别为 `judge-workers`、`backend-results`。默认只输出流长度、组状态和安全 MINID，不修改数据；`--apply` 才执行裁剪。脚本逐个检查流中的所有消费组，以最小 `last-delivered-id` 和所有组的最早 pending ID 作为边界；若边界及之前没有 pending 项，MINID 会推进到边界的精确后继，以便清除最后一个已确认条目。Lua 使用十进制字符串递增 Stream ID，避免 64 位 ID 精度损失；每次最多处理 1000 个条目，单次运行最多 5 秒，后续由 systemd 定时重试。pending 项和未读项始终保留，其他 Redis 键不动。输出中的 `safe_minid` 是本次 MINID 截止值；没有流或缺少期望消费组时跳过。
