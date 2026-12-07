@@ -47,7 +47,7 @@ func TestTraditionalCAndCppExposeHSOJ(t *testing.T) {
 			}
 			got := (TraditionalExecutor{}).Execute(t.Context(), request)
 			if got.Verdict != judge.VerdictAccepted {
-				t.Fatalf("result=%+v compile=%q", got, got.CompileError)
+				t.Fatalf("result=%+v compile=%q", got, got.CaseResults[0].Message)
 			}
 		})
 	}
@@ -65,8 +65,11 @@ func TestTraditionalAcceptedAndWrongAnswer(t *testing.T) {
 	if got.CaseResults[1].Verdict != judge.VerdictWrongAnswer {
 		t.Fatalf("case-2: %+v", got.CaseResults[1])
 	}
-	if got.CaseResults[0].Output != "ok" {
-		t.Fatalf("output artifact: %q", got.CaseResults[0].Output)
+	if string(b.store.artifact(got.CaseResults[0].OutputFile)) != "ok" {
+		t.Fatalf("output artifact: %q", b.store.artifact(got.CaseResults[0].OutputFile))
+	}
+	if upload := b.store.upload(got.CaseResults[0].OutputFile); upload.kind != "output" || upload.caseID != "case-1" {
+		t.Fatalf("output artifact key metadata: %+v", upload)
 	}
 	if got.CaseResults[0].CheckerMessage != "output and answer are identical." || got.CaseResults[0].Message != "" {
 		t.Fatalf("accepted default checker diagnostic: %+v", got.CaseResults[0])
@@ -240,8 +243,8 @@ func TestTraditionalPreservesCompleteOutputArtifacts(t *testing.T) {
 		t.Fatalf("verdict=%v cases=%+v", got.Verdict, got.CaseResults)
 	}
 	for _, c := range got.CaseResults {
-		if c.Output != payload || c.OutputTruncated || strings.Contains(c.Message, "truncated") {
-			t.Fatalf("complete output lost: length=%d truncated=%v message=%q", len(c.Output), c.OutputTruncated, c.Message)
+		if string(b.store.artifact(c.OutputFile)) != payload || c.OutputTruncated || strings.Contains(c.Message, "truncated") {
+			t.Fatalf("complete output lost: ref=%+v truncated=%v message=%q", c.OutputFile, c.OutputTruncated, c.Message)
 		}
 	}
 	if err := got.Validate(); err != nil {
@@ -254,7 +257,7 @@ func TestOutputOnly(t *testing.T) {
 	b.source([]byte("answer\n"))
 	b.testCase("case-1", "", "answer\n")
 	got := runRequest(t, b.job2(), b.store)
-	if got.Verdict != judge.VerdictAccepted || got.CaseResults[0].Output != "answer\n" {
+	if got.Verdict != judge.VerdictAccepted || string(b.store.artifact(got.CaseResults[0].OutputFile)) != "answer\n" {
 		t.Fatalf("result=%+v case=%+v", got, got.CaseResults[0])
 	}
 	b2 := newJobBuilder(judge.ProblemOutputOnly, "")
@@ -280,7 +283,7 @@ func TestTraditionalLanguageVersionAndOptions(t *testing.T) {
 	b.testCase("case", "1 2\n", "103")
 	got := runRequest(t, b.job2(), b.store)
 	if got.Verdict != judge.VerdictAccepted {
-		t.Fatalf("result=%+v case=%+v compile=%q", got, got.CaseResults[0], got.CompileError)
+		t.Fatalf("result=%+v case=%+v compile=%q", got, got.CaseResults[0], got.CaseResults[0].Message)
 	}
 }
 
@@ -296,6 +299,6 @@ func TestFileIORedirect(t *testing.T) {
 	b.job.Config.FileIO = &judge.FileIOConfig{Input: "data.in", Output: "data.out"}
 	got := runRequest(t, b.job2(), b.store)
 	if got.Verdict != judge.VerdictAccepted {
-		t.Fatalf("fileIO verdict: %v score=%d msg=%.200s compile=%.200s", got.Verdict, got.Score, got.Message, got.CompileError)
+		t.Fatalf("fileIO verdict: %v score=%d msg=%.200s", got.Verdict, got.Score, got.Message)
 	}
 }

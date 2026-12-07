@@ -160,7 +160,7 @@ func (p RedisPublisher) PublishResult(ctx context.Context, messageType string, p
 		return errors.New("redis publisher is not configured")
 	}
 	_, err = p.Client.XAdd(ctx, &redis.XAddArgs{Stream: p.Stream, Values: map[string]any{
-		"schema_version": judge.SchemaVersion, "message_type": messageType, "payload": string(body),
+		"schema_version": judge.ResultSchemaVersion, "message_type": messageType, "payload": body,
 	}}).Result()
 	return err
 }
@@ -210,11 +210,11 @@ func (p RedisPublisher) publishOnce(ctx context.Context, identity string, payloa
 	key := prefix + ":" + identity
 	if lease != nil {
 		return publishLeasedScript.Run(ctx, p.Client, []string{key, lease.Stream},
-			p.Stream, strconv.Itoa(judge.SchemaVersion), judge.MessageTypeJobResult, string(body), max(1, int(ttl.Seconds())),
+			p.Stream, strconv.Itoa(judge.ResultSchemaVersion), judge.MessageTypeJobResult, body, max(1, int(ttl.Seconds())),
 			lease.Group, lease.Consumer, lease.MessageID).Text()
 	}
 	return publishOnceScript.Run(ctx, p.Client, []string{key},
-		p.Stream, strconv.Itoa(judge.SchemaVersion), judge.MessageTypeJobResult, string(body), max(1, int(ttl.Seconds())),
+		p.Stream, strconv.Itoa(judge.ResultSchemaVersion), judge.MessageTypeJobResult, body, max(1, int(ttl.Seconds())),
 	).Text()
 }
 
@@ -245,7 +245,7 @@ func (p RedisDeadLetterPublisher) PublishDeadLetter(ctx context.Context, reason 
 	_, err = p.Client.XAdd(ctx, &redis.XAddArgs{Stream: p.Stream, Values: map[string]any{
 		"schema_version": judge.SchemaVersion,
 		"message_type":   judge.MessageTypeDeadLetter,
-		"payload":        string(inner),
+		"payload":        inner,
 	}}).Result()
 	return err
 }

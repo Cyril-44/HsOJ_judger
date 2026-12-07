@@ -5,10 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
 )
@@ -82,3 +87,133 @@ func TestRegistryRejectsUnknownAdapter(t *testing.T) {
 		t.Fatal("unknown adapter was accepted")
 	}
 }
+
+func TestArtifactStoreStreams64MiBToPrivateS3(t *testing.T) {
+	const objectSize = int64(64 << 20)
+	var received int64
+	var metadata http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
+			metadata = r.Header.Clone()
+			w.Header().Set("Content-Type", "application/xml")
+			key := strings.TrimPrefix(r.URL.Path, "/hsoj-judge-artifacts/")
+			_, _ = fmt.Fprintf(w, `<InitiateMultipartUploadResult><Bucket>hsoj-judge-artifacts</Bucket><Key>%s</Key><UploadId>u1</UploadId></InitiateMultipartUploadResult>`, key)
+		case r.Method == http.MethodPut && r.URL.Query().Has("partNumber"):
+			n, err := io.Copy(io.Discard, r.Body)
+			if err != nil {
+				t.Errorf("read multipart part: %v", err)
+			}
+			received += n
+			w.Header().Set("ETag", `"etag"`)
+		case r.Method == http.MethodPost && r.URL.Query().Has("uploadId"):
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/xml")
+			key := strings.TrimPrefix(r.URL.Path, "/hsoj-judge-artifacts/")
+			_, _ = fmt.Fprintf(w, `<CompleteMultipartUploadResult><Location>%s/hsoj-judge-artifacts/%s</Location><Bucket>hsoj-judge-artifacts</Bucket><Key>%s</Key><ETag>"etag"</ETag></CompleteMultipartUploadResult>`, serverURL(r), key, key)
+		default:
+			t.Errorf("unexpected S3 request %s %s", r.Method, r.URL.String())
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	path := filepath.Join(t.TempDir(), "artifact")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.CopyN(f, zeroReader{}, objectSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store := &MinioArtifactStore{AccessKey: "worker", SecretKey: "secret", Endpoint: strings.TrimPrefix(server.URL, "http://"),
+		Bucket: "hsoj-judge-artifacts", PutTimeout: 30 * time.Second}
+	job := judge.Job{JobID: "job-1", RunID: "run-1", Attempt: 2}
+	ref, err := store.Store(context.Background(), job, "case-1", "output", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.Bytes != objectSize || len(ref.SHA256) != 64 || received < objectSize || received > objectSize+(1<<20) {
+		t.Fatalf("artifact ref=%+v received=%d", ref, received)
+	}
+	for name, want := range map[string]string{"hsoj-job-id": "job-1", "hsoj-run-id": "run-1", "hsoj-attempt": "2", "hsoj-case-id": "case-1", "hsoj-kind": "output", "hsoj-sha256": ref.SHA256} {
+		if got := metadata.Get("X-Amz-Meta-" + name); !strings.EqualFold(got, want) {
+			t.Errorf("metadata %s=%q want %q", name, got, want)
+		}
+	}
+}
+
+func TestArtifactStoreUploadsZeroByteOutput(t *testing.T) {
+	var gotBody []byte
+	var gotHeader http.Header
+	var gotLength int64
+	var gotTransfer []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Query().Has("location") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`)
+			return
+		}
+		if r.Method != http.MethodPut {
+			t.Errorf("unexpected S3 request %s %s", r.Method, r.URL.String())
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		gotHeader = r.Header.Clone()
+		gotLength, gotTransfer = r.ContentLength, r.TransferEncoding
+		var err error
+		gotBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read zero-size upload: %v", err)
+		}
+		w.Header().Set("ETag", `"empty"`)
+	}))
+	defer server.Close()
+
+	path := filepath.Join(t.TempDir(), "empty-output")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := &MinioArtifactStore{AccessKey: "worker", SecretKey: "secret", Endpoint: strings.TrimPrefix(server.URL, "http://"), Bucket: "hsoj-judge-artifacts"}
+	ref, err := store.Store(context.Background(), judge.Job{JobID: "job-1", RunID: "run-1", Attempt: 1}, "case-1", "output", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.Bytes != 0 || ref.SHA256 != hex.EncodeToString(sha256.New().Sum(nil)) ||
+		!strings.HasPrefix(string(gotBody), "0;chunk-signature=") || !strings.HasSuffix(string(gotBody), "\r\n\r\n") ||
+		gotLength != -1 || len(gotTransfer) != 1 || gotTransfer[0] != "chunked" {
+		t.Fatalf("invalid zero-byte signed upload ref=%+v body=%q content_length=%d transfer=%v headers=%v", ref, gotBody, gotLength, gotTransfer, gotHeader)
+	}
+	if gotHeader.Get("X-Amz-Meta-Hsoj-Kind") != "output" || gotHeader.Get("X-Amz-Meta-Hsoj-Sha256") != ref.SHA256 {
+		t.Fatalf("zero-byte upload metadata missing: %v", gotHeader)
+	}
+}
+
+func TestArtifactStoreRequiresKindSpecificCaseIdentity(t *testing.T) {
+	store := &MinioArtifactStore{}
+	job := judge.Job{JobID: "job-1", RunID: "run-1", Attempt: 1}
+	for _, input := range []struct{ caseID, kind string }{
+		{"", "output"}, {"case/escape", "output"}, {"case-1", "compileOutput"}, {"case-1", "unknown"},
+	} {
+		if _, err := store.Store(context.Background(), job, input.caseID, input.kind, "/does/not/matter"); err == nil {
+			t.Errorf("accepted caseID=%q kind=%q", input.caseID, input.kind)
+		}
+	}
+	if !safeArtifactIdentity(job, "", "compileOutput") || !safeArtifactIdentity(job, "case-1", "checkerOutput") {
+		t.Fatal("rejected a valid compile/per-case artifact identity")
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 0
+	}
+	return len(p), nil
+}
+
+func serverURL(r *http.Request) string { return "http://" + r.Host }

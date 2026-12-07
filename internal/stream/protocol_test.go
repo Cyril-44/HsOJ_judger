@@ -1,6 +1,9 @@
 package stream
 
 import (
+	"encoding/json"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,11 +76,26 @@ func TestEncodeAndParseResultEnvelope(t *testing.T) {
 		CaseResults: []judge.CaseResult{{
 			JobID: "j1", RunID: "r1", CaseID: "c1", CaseNo: 1,
 			Verdict: judge.VerdictAccepted, Score: 100, TimeMS: 3, MemoryKB: 2,
+			OutputFile: &judge.ArtifactRef{ID: "00000000-0000-4000-8000-000000000001", Bytes: 4, SHA256: strings.Repeat("a", 64)},
 		}},
 	}
 	data, err := EncodeResult(result)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"schema_version":4`) {
+		t.Fatalf("result envelope is not version 4: %s", data)
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	casePayload := envelope["payload"].(map[string]any)["case_results"].([]any)[0].(map[string]any)
+	if casePayload["output_file"] == nil || casePayload["output"] != nil || casePayload["feed"] != nil || casePayload["stderr"] != nil {
+		t.Fatalf("result did not use artifact-only output fields: %s", data)
+	}
+	if _, err := ParseResult([]byte(strings.Replace(string(data), `"schema_version":4`, `"schema_version":3`, 1))); err == nil {
+		t.Fatal("accepted a v3 terminal result")
 	}
 	parsed, err := ParseResult(data)
 	if err != nil {
@@ -85,6 +103,47 @@ func TestEncodeAndParseResultEnvelope(t *testing.T) {
 	}
 	if parsed.JobID != result.JobID || parsed.CaseResults[0].CaseNo != 1 {
 		t.Fatalf("parsed=%+v", parsed)
+	}
+}
+
+func TestProtocolSchemaMatchesArtifactV4WireContract(t *testing.T) {
+	data, err := os.ReadFile("../../api/judge-protocol.schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		OneOf []struct {
+			Properties map[string]struct {
+				Const any `json:"const"`
+			} `json:"properties"`
+		} `json:"oneOf"`
+		Definitions map[string]struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		} `json:"definitions"`
+	}
+	if err := json.Unmarshal(data, &schema); err != nil {
+		t.Fatal(err)
+	}
+	versions := map[string]any{}
+	for _, envelope := range schema.OneOf {
+		kind := envelope.Properties["message_type"].Const
+		versions[kind.(string)] = envelope.Properties["schema_version"].Const
+	}
+	if versions[judge.MessageTypeJob] != "3" || versions[judge.MessageTypeJobProgress] != "3" || versions[judge.MessageTypeJobResult] != "4" {
+		t.Fatalf("unexpected protocol schema versions: %v", versions)
+	}
+	caseProps := schema.Definitions["case_result"].Properties
+	for _, legacy := range []string{"output", "feed", "stage_a_output", "stderr"} {
+		if _, exists := caseProps[legacy]; exists {
+			t.Errorf("legacy inline result property %q remains in schema", legacy)
+		}
+	}
+	resultProps := schema.Definitions["job_result"].Properties
+	if _, exists := resultProps["compile_error"]; exists {
+		t.Error("inline compile_error remains in result schema")
+	}
+	if _, exists := resultProps["compile_file"]; !exists {
+		t.Error("compile_file is missing from result schema")
 	}
 }
 

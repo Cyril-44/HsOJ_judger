@@ -82,10 +82,10 @@ int main(int argc,char**argv){registerTestlibCmd(argc,argv);ouf.readToken();int 
 				t.Fatalf("result=%+v cases=%+v", result, result.CaseResults)
 			}
 			point := result.CaseResults[0]
-			if fixture.want == judge.VerdictAccepted && fixture.record && (point.Output != "PING\n" || point.Feed != "PING\n") {
+			if fixture.want == judge.VerdictAccepted && fixture.record && (string(b.store.artifact(point.OutputFile)) != "PING\n" || string(b.store.artifact(point.FeedFile)) != "PING\n") {
 				t.Fatalf("missing interaction: %+v", point)
 			}
-			if !fixture.record && (point.Output != "" || point.Feed != "") {
+			if !fixture.record && (point.OutputFile != nil || point.FeedFile != nil) {
 				t.Fatalf("disabled transcript retained content: %+v", point)
 			}
 		})

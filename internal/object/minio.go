@@ -2,9 +2,14 @@ package object
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"regexp"
+	"strconv"
 	"sync"
 	"time"
 
@@ -12,6 +17,8 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
+	"github.com/cyril/HsOJ_judger/internal/safefile"
+	"github.com/google/uuid"
 )
 
 // MinioLoader fetches file-table objects over the S3 API. Credentials are
@@ -29,6 +36,132 @@ type MinioLoader struct {
 	mu       sync.Mutex
 	instance *minio.Client
 }
+
+// MinioArtifactStore writes bounded worker output to a dedicated private bucket.
+type MinioArtifactStore struct {
+	AccessKey  string
+	SecretKey  string
+	Region     string
+	Endpoint   string
+	Bucket     string
+	UseSSL     bool
+	PutTimeout time.Duration
+	mu         sync.Mutex
+	instance   *minio.Client
+}
+
+func (m *MinioArtifactStore) Store(ctx context.Context, job judge.Job, caseID, kind, path string) (*judge.ArtifactRef, error) {
+	if !validArtifactKind(kind) || !safeArtifactIdentity(job, caseID, kind) {
+		return nil, errors.New("invalid artifact identity or kind")
+	}
+	f, err := safefile.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	maxBytes := judge.MaxObjectBytes
+	if kind == "compileOutput" {
+		maxBytes = judge.MaxCompileOutputBytes
+	}
+	if !before.Mode().IsRegular() || before.Size() < 0 || before.Size() > maxBytes {
+		return nil, errors.New("artifact size is outside the allowed range")
+	}
+	size := before.Size()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, size+1))
+	if err != nil {
+		return nil, err
+	}
+	after, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if n != size || after.Size() != size || !after.ModTime().Equal(before.ModTime()) {
+		return nil, errors.New("artifact changed while hashing")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	client, err := m.client()
+	if err != nil {
+		return nil, err
+	}
+	timeout := m.PutTimeout
+	if timeout <= 0 {
+		timeout = 90 * time.Second
+	}
+	putCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	id := uuid.NewString()
+	metadata := map[string]string{"hsoj-job-id": job.JobID, "hsoj-run-id": job.RunID,
+		"hsoj-attempt": strconv.Itoa(job.Attempt), "hsoj-kind": kind,
+		"hsoj-sha256": hex.EncodeToString(h.Sum(nil))}
+	if caseID != "" && kind != "compileOutput" {
+		metadata["hsoj-case-id"] = caseID
+	}
+	_, err = client.PutObject(putCtx, m.Bucket, id, f, size, minio.PutObjectOptions{
+		ContentType: "application/octet-stream", UserMetadata: metadata, PartSize: 8 << 20, NumThreads: 2,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("upload artifact: %w", err)
+	}
+	return &judge.ArtifactRef{ID: id, Bytes: size, SHA256: hex.EncodeToString(h.Sum(nil))}, nil
+}
+
+func (m *MinioArtifactStore) client() (*minio.Client, error) {
+	if m.Endpoint == "" || m.Bucket == "" || m.AccessKey == "" || m.SecretKey == "" {
+		return nil, errors.New("artifact storage is not configured")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.instance != nil {
+		return m.instance, nil
+	}
+	region := m.Region
+	if region == "" {
+		region = "us-east-1"
+	}
+	transport, err := minio.DefaultTransport(m.UseSSL)
+	if err != nil {
+		return nil, err
+	}
+	transport.Proxy = nil
+	scheme := "http"
+	if m.UseSSL {
+		scheme = "https"
+	}
+	c, err := minio.New(m.Endpoint, &minio.Options{Creds: credentials.NewStaticV4(m.AccessKey, m.SecretKey, ""), Secure: m.UseSSL, Region: region,
+		Transport: pinnedTransport{base: transport, endpoint: m.Endpoint, scheme: scheme}})
+	if err != nil {
+		return nil, err
+	}
+	m.instance = c
+	return c, nil
+}
+
+func validArtifactKind(kind string) bool {
+	switch kind {
+	case "output", "feed", "stageAOutput", "stderr", "checkerOutput", "compileOutput":
+		return true
+	}
+	return false
+}
+
+func safeArtifactIdentity(job judge.Job, caseID, kind string) bool {
+	if !artifactIDPattern.MatchString(job.JobID) || !artifactIDPattern.MatchString(job.RunID) || job.Attempt <= 0 {
+		return false
+	}
+	if kind == "compileOutput" {
+		return caseID == ""
+	}
+	return artifactIDPattern.MatchString(caseID)
+}
+
+var artifactIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 func (m *MinioLoader) Kind() string { return judge.StorageMinio }
 

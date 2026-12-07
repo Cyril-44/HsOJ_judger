@@ -30,8 +30,8 @@ Checker 回归使用本地临时 C++/testlib 程序和 `0600` 文件，复现生
 空输入/答案，以及 Checker 无法改写测试文件。不连接业务队列或数据库。
 默认比较器回归还覆盖逐行尾空白与末尾空行归一化、CRLF、长行和跨 64 KiB
 边界空白，并断言 WA 报告 1-based 行号和词序号、AC 写入
-`output and answer are identical.`。执行器测试检查该消息进入每个测试点的
-`checker_message`，供 API 保存为 checker 输出 artifact；常规错误消息不重复它。
+`output and answer are identical.`。执行器测试检查有界诊断进入 `checker_message`，
+检查器输出文件通过 `checker_output_file` 引用；常规错误消息不重复该诊断。
 
 `ci/deploy/run.sh` 验证部署检查脚本、服务启动依赖和 MinIO 身份检查工具；只使用本地临时 Redis 与 HTTP 模拟服务，不执行管理员安装。Redis 权限模板的实际交付回归位于 `ci/security/redis_acl_test.go`。详细部署步骤见 [`deploy/README.zh-CN.md`](../deploy/README.zh-CN.md)。
 
@@ -41,13 +41,17 @@ Checker 回归使用本地临时 C++/testlib 程序和 `0600` 文件，复现生
 sudo python3 /home/cyril/HsOJ/judger/ci/deploy/verify_installed.py
 ```
 
-脚本以专用账户运行 `/opt/hsoj-judge/current` 中的真实 Worker，使用生产语言定义、testlib 和相同的 Redis ACL 模板。它启动仅监听私有 UNIX socket 的临时 Redis，以及提供虚构 UUID 文件的本机 HTTP 服务，使用 box 980 起的箱号；不读取业务任务、不改业务 Redis、MinIO 或数据库。当前验证覆盖 C/C++/Python 正常程序、错误答案、编译错误、超时、输出超限、编译缓存复用，以及结果发布和任务确认，共 13 个样例，包含 `UMask=0077` 下的 testlib AC/WA、文件 IO、提交答案和空输入/答案。
+脚本以专用账户运行 `/opt/hsoj-judge/current` 中的真实 Worker，使用生产语言定义、testlib 和相同的 Redis ACL 模板。它启动仅监听私有 UNIX socket 的临时 Redis，以及提供虚构 UUID 文件的本机 HTTP 服务；同一服务只接受写入独立测试 artifact bucket 的 PUT。终态结果必须使用 v4 且不含内联输出字节，脚本会校验 artifact 引用的字节数和 SHA-256。使用 box 980 起的箱号；不读取业务任务、不改业务 Redis、MinIO 或数据库。当前验证覆盖 C/C++/Python 正常程序、错误答案、编译错误、超时、输出超限、编译缓存复用，以及结果发布和任务确认，共 13 个样例，包含 `UMask=0077` 下的 testlib AC/WA、文件 IO、提交答案和空输入/答案。
 
 工作目录计入专用文件系统容量；退出前先停止测试进程，再回收临时文件。结果及进程日志保留在 root 私有维护目录的 `verification-*` 中。该脚本属于当前主机的部署验证，不在普通 CI 中自动运行。
 
 实时评测回归验证跨 Subtask、跨提交的全局测试点池、单核模式、指定 CPU 独占与归还、编译共享执行槽、交互沙箱成对预留、取消后等待清理、异常后容量归还、完整逐点通知，以及任务所有权转移后的进度发布限制。部署回归验证配置保留和版本安装失败回退。均使用本地隔离 fixture。
 
-结果回归还验证超过 17MB 的完整结果通过 Redis 发布和往返解析、100 个测试点输出不受总预算截断、交互和通信阶段完整记录，以及取消仍能终止任务。
+协议版本保持 Job/Progress v3；只有终态 `judge.job_result` 使用 v4。结果回归为 100 个
+各含 170,000 字节输出的测试点写入 file-backed artifact fixture，逐个校验引用、字节数和
+SHA-256，并确认 Redis 发布及往返解析后的终态 payload 小于 1 MiB，且不含内联输出。
+MinIO fake-S3 回归上传 64 MiB 对象，使用固定 8 MiB multipart 分块并检查对象元数据。
+交互和通信阶段记录及取消后终止任务的回归仍保留。
 
 提交答案回归验证跨测试点、跨 Subtask 的独立文件映射，普通比较、token 比较与 testlib SPJ 共用处理路径，SPJ 可读取输入及标准答案，以及未知文件 UUID、文件类型错误和传统任务混入答案文件引用时的协议校验。
 `tests[].submission` 留空表示旧提交中缺失新数据要求的答案文件，该测试点直接 WA 并继续评测其他点；

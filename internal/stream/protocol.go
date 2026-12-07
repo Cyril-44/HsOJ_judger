@@ -83,7 +83,7 @@ func EncodeResult(result judge.JobResult) ([]byte, error) {
 		return nil, err
 	}
 	return json.Marshal(ResultEnvelope{
-		SchemaVersion: judge.SchemaVersion, MessageType: judge.MessageTypeJobResult, Payload: payload,
+		SchemaVersion: judge.ResultSchemaVersion, MessageType: judge.MessageTypeJobResult, Payload: payload,
 	})
 }
 
@@ -99,7 +99,7 @@ func ParseResult(data []byte) (judge.JobResult, error) {
 	if err := dec.Decode(new(any)); err != io.EOF {
 		return judge.JobResult{}, errors.New("trailing result envelope data")
 	}
-	if envelope.SchemaVersion != judge.SchemaVersion || envelope.MessageType != judge.MessageTypeJobResult {
+	if envelope.SchemaVersion != judge.ResultSchemaVersion || envelope.MessageType != judge.MessageTypeJobResult {
 		return judge.JobResult{}, errors.New("invalid result envelope")
 	}
 	var result judge.JobResult

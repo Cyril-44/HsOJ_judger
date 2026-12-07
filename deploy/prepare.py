@@ -105,13 +105,25 @@ def prepare(output, project):
     suffix = secrets.token_hex(6)
     account = "hsoj-judge-" + suffix
     secret = secrets.token_hex(32)
+    artifact_api_secret = secrets.token_hex(32)
     write_private(output / "minio-account.json", json.dumps({
         "endpoint": minio["endpoint"], "tls": bool(minio.get("use_ssl", False)), "bucket": minio["bucket"],
         "admin_access_key": minio["access_key"], "admin_secret_key": minio["secret_key"],
         "worker_access_key": account, "worker_secret_key": secret, "policy": account + "-readonly",
     }, indent=2) + "\n")
+    write_private(output / "artifact-minio.json", json.dumps({
+        "endpoint": minio["endpoint"], "tls": bool(minio.get("use_ssl", False)),
+        "bucket": "hsoj-judge-artifacts", "main_bucket": minio["bucket"],
+        "admin_access_key": "", "admin_secret_key": "",
+        "worker_access_key": account, "worker_secret_key": secret,
+        "worker_artifact_policy": account + "-artifact-write",
+        "api_access_key": "hsoj-judge-artifact-api",
+        "api_secret_key": artifact_api_secret,
+        "api_artifact_policy": "hsoj-judge-artifact-api-read",
+    }, indent=2) + "\n")
     env = {key: value for key, value in worker.items() if key.startswith("JUDGE_") and value}
     env.update({"REDIS_URL": "redis://hsoj-judge:" + passwords["JUDGE"] + "@127.0.0.1:6379/0",
+                "JUDGE_ARTIFACT_BUCKET": "hsoj-judge-artifacts",
                 "JUDGE_S3_ACCESS_KEY": account, "JUDGE_S3_SECRET_KEY": secret,
                 "JUDGE_S3_USE_SSL": "true" if minio.get("use_ssl", False) else "false",
                 "JUDGE_WORK_ROOT": "/var/lib/hsoj-judge/work",

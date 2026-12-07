@@ -239,9 +239,28 @@ func TestCaseResultAcceptsCompleteLargeArtifacts(t *testing.T) {
 		StartedAt: time.Unix(1, 0), FinishedAt: time.Unix(2, 0),
 		CaseResults: []CaseResult{{JobID: "j", RunID: "r", CaseID: "a", CaseNo: 1,
 			Verdict: VerdictAccepted, Score: 100,
-			Output: strings.Repeat("x", 700_000), Feed: strings.Repeat("y", 700_000), StageAOutput: strings.Repeat("z", 700_000)}}}
+			OutputFile:       &ArtifactRef{ID: "00000000-0000-4000-8000-000000000000", Bytes: 700_000, SHA256: strings.Repeat("a", 64)},
+			FeedFile:         &ArtifactRef{ID: "00000000-0000-4000-8000-000000000001", Bytes: 700_000, SHA256: strings.Repeat("b", 64)},
+			StageAOutputFile: &ArtifactRef{ID: "00000000-0000-4000-8000-000000000002", Bytes: 700_000, SHA256: strings.Repeat("c", 64)}}}}
 	if err := result.Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestJobResultRejectsInvalidArtifactReferences(t *testing.T) {
+	base := JobResult{JobID: "j", RunID: "r", Attempt: 1, Verdict: VerdictSystemError,
+		StartedAt: time.Unix(1, 0), FinishedAt: time.Unix(2, 0)}
+	for _, ref := range []*ArtifactRef{
+		{ID: "not-a-uuid", Bytes: 1, SHA256: strings.Repeat("a", 64)},
+		{ID: "00000000-0000-4000-8000-000000000000", Bytes: MaxObjectBytes + 1, SHA256: strings.Repeat("a", 64)},
+		{ID: "00000000-0000-4000-8000-000000000000", Bytes: MaxCompileOutputBytes + 1, SHA256: strings.Repeat("a", 64)},
+		{ID: "00000000-0000-4000-8000-000000000000", Bytes: 1, SHA256: strings.Repeat("A", 64)},
+	} {
+		result := base
+		result.CompileFile = ref
+		if err := result.Validate(); err == nil {
+			t.Fatalf("invalid artifact reference accepted: %+v", ref)
+		}
 	}
 }
 

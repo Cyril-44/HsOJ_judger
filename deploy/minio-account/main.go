@@ -31,6 +31,25 @@ type settings struct {
 	Policy       string `json:"policy"`
 }
 
+// artifactSettings are separate from the legacy read-only account settings;
+// only explicit artifact-provision performs additive MinIO changes.
+type artifactSettings struct {
+	Endpoint     string `json:"endpoint"`
+	TLS          bool   `json:"tls"`
+	Bucket       string `json:"bucket"`
+	MainBucket   string `json:"main_bucket"`
+	AdminKey     string `json:"admin_access_key"`
+	AdminSecret  string `json:"admin_secret_key"`
+	WorkerKey    string `json:"worker_access_key"`
+	WorkerSecret string `json:"worker_secret_key"`
+	WorkerPolicy string `json:"worker_artifact_policy"`
+	APIKey       string `json:"api_access_key"`
+	APISecret    string `json:"api_secret_key"`
+	APIPolicy    string `json:"api_artifact_policy"`
+}
+
+const artifactBucket = "hsoj-judge-artifacts"
+
 type operationError struct{ step, code string }
 
 func (e operationError) Error() string { return e.step + " (" + e.code + ")" }
@@ -217,8 +236,8 @@ func provision(ctx context.Context, path string, s settings) error {
 }
 
 func main() {
-	if len(os.Args) != 3 || (os.Args[1] != "provision" && os.Args[1] != "verify") {
-		fmt.Fprintln(os.Stderr, "usage: minio-account provision|verify PRIVATE_SETTINGS_JSON")
+	if len(os.Args) != 3 || (os.Args[1] != "provision" && os.Args[1] != "verify" && os.Args[1] != "artifact-plan" && os.Args[1] != "artifact-verify" && os.Args[1] != "artifact-provision") {
+		fmt.Fprintln(os.Stderr, "usage: minio-account provision|verify|artifact-plan|artifact-verify|artifact-provision PRIVATE_SETTINGS_JSON")
 		os.Exit(2)
 	}
 	if err := run(os.Args[1], os.Args[2]); err != nil {
@@ -240,6 +259,9 @@ func run(action, path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
+	}
+	if strings.HasPrefix(action, "artifact-") {
+		return runArtifacts(action, path, data)
 	}
 	var s settings
 	if err := json.Unmarshal(data, &s); err != nil {

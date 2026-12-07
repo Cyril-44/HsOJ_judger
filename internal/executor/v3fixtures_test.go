@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -20,12 +21,59 @@ import (
 // fakeStore backs the "minio" adapter with an in-memory map for tests; it
 // verifies digests exactly like the real loader.
 type fakeStore struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-	nextID  int
+	mu          sync.Mutex
+	objects     map[string][]byte
+	uploads     map[string]artifactUpload
+	nextID      int
+	artifactErr error
 }
 
-func newFakeStore() *fakeStore { return &fakeStore{objects: map[string][]byte{}} }
+type artifactUpload struct{ caseID, kind string }
+
+func (f *fakeStore) Store(_ context.Context, _ judge.Job, caseID, kind, path string) (*judge.ArtifactRef, error) {
+	if f.artifactErr != nil {
+		return nil, f.artifactErr
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	data, readErr := io.ReadAll(file)
+	closeErr := file.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	entry := f.put(data)
+	f.mu.Lock()
+	f.uploads[entry.ID] = artifactUpload{caseID: caseID, kind: kind}
+	f.mu.Unlock()
+	return &judge.ArtifactRef{ID: entry.ID, Bytes: entry.Bytes, SHA256: entry.SHA256}, nil
+}
+
+func (f *fakeStore) artifact(ref *judge.ArtifactRef) []byte {
+	if ref == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]byte(nil), f.objects[ref.ID]...)
+}
+
+func (f *fakeStore) upload(ref *judge.ArtifactRef) artifactUpload {
+	if ref == nil {
+		return artifactUpload{}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.uploads[ref.ID]
+}
+
+func newFakeStore() *fakeStore {
+	return &fakeStore{objects: map[string][]byte{}, uploads: map[string]artifactUpload{}}
+}
 
 func (f *fakeStore) Kind() string { return judge.StorageMinio }
 
@@ -135,7 +183,8 @@ func testRequest(t *testing.T, job judge.Job, store *fakeStore) Request {
 	local := sandbox.LocalRunner{AllowInsecure: true}
 	request := Request{
 		Context: context.Background(), Job: job, WorkRoot: t.TempDir(),
-		Loader: object.NewRegistry(store), Files: NewFileStore(job, object.NewRegistry(store), t.TempDir()),
+		Artifacts: store,
+		Loader:    object.NewRegistry(store), Files: NewFileStore(job, object.NewRegistry(store), t.TempDir()),
 		Compiler: compiler.FileService{
 			Runner: local, Languages: map[string]compiler.Language{
 				"python": {Name: "Python", Extension: ".py", Run: []string{"python3", "{source}"}, Interpreted: true},

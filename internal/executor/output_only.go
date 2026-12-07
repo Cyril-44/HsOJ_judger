@@ -49,7 +49,7 @@ func (OutputOnlyExecutor) Execute(ctx context.Context, request Request) judge.Jo
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }
 
-func gradeOutputOnlyCase(ctx context.Context, request Request, plan *checkerPlan, index int, submissionPath string) judge.CaseResult {
+func gradeOutputOnlyCase(ctx context.Context, request Request, plan *checkerPlan, index int, submissionPath string) (returned judge.CaseResult) {
 	job := request.Job
 	test := job.Tests[index]
 	result := caseResult(job, index, test, judge.VerdictSystemError, 0)
@@ -59,6 +59,12 @@ func gradeOutputOnlyCase(ctx context.Context, request Request, plan *checkerPlan
 		return result
 	}
 	defer os.RemoveAll(caseDir)
+	defer func() {
+		artifactCtx, cancel := artifactContext(ctx)
+		defer cancel()
+		storeCaseArtifact(artifactCtx, request, &returned, "output", submissionPath)
+		storeCheckerMessage(artifactCtx, request, &returned, caseDir)
+	}()
 	input := filepath.Join(caseDir, "input")
 	if err := stageCaseFile(ctx, request, test.Input, judge.FileInput, input, "input"); err != nil {
 		return fetchCaseFailure(result, err)
@@ -97,6 +103,5 @@ func gradeOutputOnlyCase(ctx context.Context, request Request, plan *checkerPlan
 	}
 	result.CheckerMessage = outcome.Message
 	result.OutputBytes = answerBytes
-	result.Output = artifactText(submissionPath)
 	return result
 }

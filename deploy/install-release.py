@@ -20,6 +20,8 @@ UNIT = "hsoj-judge.service"
 
 def stage_release(bundle, destination):
     manifest_path = bundle / "sha256.json"
+    if not manifest_path.exists():
+        manifest_path = bundle / "release-sha256.json"
     if manifest_path.is_symlink():
         raise ValueError("manifest must be a regular file")
     manifest = json.loads(manifest_path.read_text())
@@ -50,7 +52,12 @@ def stage_release(bundle, destination):
 
 def release_matches(bundle, release):
     try:
-        expected = json.loads((bundle / "sha256.json").read_text())
+        manifest = bundle / "sha256.json"
+        if not manifest.exists():
+            manifest = bundle / "release-sha256.json"
+        if manifest.is_symlink():
+            return False
+        expected = json.loads(manifest.read_text())
         if set(expected) != FILES or json.loads((release / "sha256.json").read_text()) != expected:
             return False
         for relative in FILES:
@@ -97,7 +104,27 @@ def activate(previous, release):
         raise
 
 
-def install(bundle):
+def activate_stopped(previous, release):
+    """Switch only from a known stopped worker; rollback pointer but stay stopped."""
+    state = subprocess.run(["systemctl", "show", UNIT, "--property=ActiveState", "--value"], check=True, capture_output=True, text=True).stdout.strip()
+    pid = subprocess.run(["systemctl", "show", UNIT, "--property=MainPID", "--value"], check=True, capture_output=True, text=True).stdout.strip()
+    if state != "inactive" or pid != "0":
+        raise ValueError("worker must be stopped with MainPID=0 before protocol cutover")
+    try:
+        point_current(release)
+        subprocess.run(["systemctl", "start", UNIT], check=True)
+        for _ in range(5):
+            time.sleep(1)
+            subprocess.run(["systemctl", "is-active", "--quiet", UNIT], check=True)
+        record(previous, release, "active_stopped_cutover")
+    except BaseException:
+        subprocess.run(["systemctl", "stop", UNIT], check=False)
+        point_current(previous)
+        record(previous, release, "rolled_back_stopped")
+        raise
+
+
+def install(bundle, stage_only=False, activate_stopped_release=False, expected_current=None):
     if os.geteuid() != 0:
         raise ValueError("run this reviewed installer with sudo")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", bundle.name):
@@ -109,7 +136,11 @@ def install(bundle):
         releases = ROOT / "releases"
         if previous.parent != releases or previous.stat().st_uid != 0:
             raise ValueError("current release must be root-owned under /opt/hsoj-judge/releases")
-        subprocess.run(["systemctl", "is-active", "--quiet", UNIT], check=True)
+        if activate_stopped_release:
+            if not expected_current or previous.name != expected_current:
+                raise ValueError("current release does not match --expected-current")
+        elif not stage_only:
+            subprocess.run(["systemctl", "is-active", "--quiet", UNIT], check=True)
         release = releases / bundle.name
         if release.exists() and not release_matches(bundle, release):
             # Preserve an interrupted or different stage and create a fresh one.
@@ -120,8 +151,15 @@ def install(bundle):
             print("Worker release is already installed and active: " + str(release))
             return
         record(previous, release, "staged")
-        activate(previous, release)
-        print("Worker updated: " + str(release))
+        if stage_only:
+            print("Verified release staged without changing current or service: " + str(release))
+            return
+        if activate_stopped_release:
+            activate_stopped(previous, release)
+            print("Worker release activated from an explicitly stopped service: " + str(release))
+        else:
+            activate(previous, release)
+            print("Worker updated: " + str(release))
         print("Previous release retained: " + str(previous))
         print("CPU and parallelism settings retained in /etc/hsoj/judge.env")
 
@@ -129,8 +167,16 @@ def install(bundle):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--stage-only", action="store_true", help="verify/copy release without changing current or services")
+    modes.add_argument("--activate-stopped", action="store_true", help="activate only when the worker is inactive with MainPID=0")
+    parser.add_argument("--expected-current", help="required current release name for --activate-stopped")
     args = parser.parse_args()
     try:
-        install(args.bundle.absolute())
+        if args.expected_current and not args.activate_stopped:
+            raise ValueError("--expected-current requires --activate-stopped")
+        if args.activate_stopped and not args.expected_current:
+            raise ValueError("--activate-stopped requires --expected-current")
+        install(args.bundle.absolute(), args.stage_only, args.activate_stopped, args.expected_current)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise SystemExit("Release installation stopped: " + str(error))

@@ -1,8 +1,8 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://hsoj.local/api/judge-protocol.schema.json",
-  "title": "HsOJ judge transport protocol v3",
-  "description": "Redis Stream message contract between the API and the external judge worker. XADD fields: schema_version=3, message_type (judge.job | judge.job_progress | judge.job_result), payload (the domain object itself as JSON — never a nested envelope; the worker parses payloads with DisallowUnknownFields and rejects unknown fields). v3 replaces the /tmp bootstrap-directory transfer with an object-store exchange: the job carries a file table (uuid + object key + sha256/bytes) plus a storage endpoint pointer, and the worker downloads the bytes itself using its own MinIO credentials. Progress shares the result stream: compiling, compiled, case_started and case_finished. It carries identity and bounded metrics only; terminal results remain authoritative.",
+  "title": "HsOJ judge transport protocol v3 jobs/progress and v4 results",
+  "description": "Redis Stream contract between API and external judge worker. Jobs and progress use schema_version=3; terminal judge.job_result uses schema_version=4. Redis stores schema_version, message_type, and payload as fields; the payload is the domain object itself, never a nested envelope. v3 jobs reference immutable input files through a UUID file table and worker-pinned MinIO storage. Progress remains v3 and carries bounded metrics only. v4 results carry bounded diagnostic messages and private artifact references; output bytes and compiler logs are not embedded in results.",
   "definitions": {
     "safe_id": {
       "type": "string",
@@ -504,8 +504,8 @@
     },
     "case_result": {
       "type": "object",
-      "description": "Per-test report. verdict carries the outcome (the API derives status when persisting); memory is reported as peak_memory_kb.",
-      "additionalProperties": true,
+      "description": "Per-test report. Large outputs are private artifact references; only bounded diagnostics remain inline.",
+      "additionalProperties": false,
       "required": [
         "job_id",
         "run_id",
@@ -527,10 +527,6 @@
         "case_no": {
           "type": "integer",
           "minimum": 1
-        },
-        "cpu_id": {
-          "type": "integer",
-          "minimum": 0
         },
         "verdict": {
           "type": "string"
@@ -559,44 +555,26 @@
         "exit_code": {
           "type": "integer"
         },
-        "input": {
-          "type": "string"
-        },
-        "output": {
-          "type": "string"
-        },
-        "stderr": {
-          "type": "string"
-        },
-        "feed": {
-          "type": "string",
-          "description": "Complete recorded interactor-to-contestant stream."
-        },
         "checker_message": {
-          "type": "string"
+          "type": "string",
+          "maxLength": 4096
         },
         "message": {
           "type": "string",
-          "description": "Direct execution/compilation/system diagnostic, never aliased into checker_message."
-        },
-        "sandbox": {
-          "type": "string"
-        },
-        "stage_a_output": {
-          "type": "string",
-          "description": "Complete communication A transfer file supplied to B. output is the complete B final file."
+          "maxLength": 4096,
+          "description": "Bounded execution or system diagnostic."
         },
         "output_truncated": {
           "type": "boolean",
-          "description": "Whether this report contains only a captured prefix; current workers capture complete output."
+          "description": "Whether captured contestant output was truncated before it was stored."
         },
         "feed_truncated": {
           "type": "boolean",
-          "description": "Whether this report contains only a captured prefix; current workers capture complete output."
+          "description": "Whether captured interactor feed was truncated before it was stored."
         },
         "stage_a_output_truncated": {
           "type": "boolean",
-          "description": "Whether this report contains only a captured prefix; current workers capture complete output."
+          "description": "Whether the communication A output was truncated before it was stored."
         },
         "stage_a_time_ms": {
           "type": "integer",
@@ -607,6 +585,21 @@
           "type": "integer",
           "minimum": 0,
           "description": "Contestant CPU time for the individual communication participant; time_ms is A+B. Omitted on ordinary single-process and historical results."
+        },
+        "output_file": {
+          "$ref": "#/definitions/artifact_ref"
+        },
+        "feed_file": {
+          "$ref": "#/definitions/artifact_ref"
+        },
+        "stage_a_output_file": {
+          "$ref": "#/definitions/artifact_ref"
+        },
+        "stderr_file": {
+          "$ref": "#/definitions/artifact_ref"
+        },
+        "checker_output_file": {
+          "$ref": "#/definitions/artifact_ref"
         }
       },
       "dependencies": {
@@ -617,8 +610,8 @@
     },
     "job_result": {
       "type": "object",
-      "description": "The API decodes results tolerantly: fields emitted by newer workers are ignored, not rejected.",
-      "additionalProperties": true,
+      "description": "Terminal v4 result. Artifact bytes are stored in the worker-pinned private MinIO bucket and referenced by UUID, size, and SHA-256.",
+      "additionalProperties": false,
       "required": [
         "job_id",
         "run_id",
@@ -626,7 +619,9 @@
         "verdict",
         "score",
         "case_count",
-        "case_results"
+        "case_results",
+        "started_at",
+        "finished_at"
       ],
       "properties": {
         "job_id": {
@@ -639,10 +634,6 @@
             }
           ],
           "description": "Optional linkage echoed from the job."
-        },
-        "revision_no": {
-          "type": "integer",
-          "minimum": 1
         },
         "run_id": {
           "$ref": "#/definitions/safe_id"
@@ -661,7 +652,7 @@
         },
         "case_count": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 0
         },
         "total_time_ms": {
           "type": "integer",
@@ -675,11 +666,8 @@
           "$ref": "#/definitions/safe_id"
         },
         "message": {
-          "type": "string"
-        },
-        "compile_error": {
           "type": "string",
-          "description": "Full compiler log on compile_error verdicts; the API persists it as the revision's compileOutput artifact (case-level messages are the fallback)."
+          "maxLength": 4096
         },
         "sandbox": {
           "type": "string"
@@ -692,18 +680,28 @@
           "type": "string",
           "format": "date-time"
         },
-        "compiler_version": {
-          "type": "string"
-        },
-        "isolate_version": {
-          "type": "string"
-        },
         "case_results": {
           "type": "array",
-          "minItems": 1,
+          "minItems": 0,
           "items": {
             "$ref": "#/definitions/case_result"
           }
+        },
+        "compile_file": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/artifact_ref"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "bytes": {
+                  "maximum": 67108864
+                }
+              }
+            }
+          ],
+          "description": "Compiler output artifact, capped at 64 MiB by the compiler sandbox."
         }
       }
     },
@@ -811,7 +809,10 @@
           "if": {
             "properties": {
               "phase": {
-                "enum": ["compiling", "compiled"]
+                "enum": [
+                  "compiling",
+                  "compiled"
+                ]
               }
             }
           },
@@ -883,6 +884,30 @@
           }
         }
       ]
+    },
+    "artifact_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/uuid",
+          "description": "Plain UUID key in the private judge-artifact bucket."
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        },
+        "sha256": {
+          "$ref": "#/definitions/sha256"
+        }
+      },
+      "description": "Private artifact pointer. The API resolves and authorizes downloads; this is never a public URL."
     }
   },
   "oneOf": [
@@ -910,7 +935,7 @@
       "type": "object",
       "properties": {
         "schema_version": {
-          "const": "3"
+          "const": "4"
         },
         "message_type": {
           "const": "judge.job_result"

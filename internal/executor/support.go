@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -202,16 +203,53 @@ func boundedFileMessage(path string, limit int64) string {
 	return text
 }
 
-// artifactText reads the complete execution artifact. Output resource limits are
-// enforced by the sandbox, independently of transport and UI preview sizes.
-func artifactText(path string) string {
-	f, err := safefile.Open(path)
-	if err != nil {
-		return ""
+// storeCaseArtifact streams a private execution file to object storage. The
+// caller keeps the file alive until this returns; storage failures are verdict
+// system errors because a result without its promised artifact is incomplete.
+func storeCaseArtifact(ctx context.Context, request Request, result *judge.CaseResult, kind, path string) {
+	if request.Artifacts == nil || path == "" {
+		return
 	}
-	defer f.Close()
-	data, _ := io.ReadAll(f)
-	return strings.ToValidUTF8(string(data), "\uFFFD")
+	info, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	if info.Size() == 0 && (kind == "stderr" || kind == "checkerOutput" || kind == "feed") {
+		return
+	}
+	ref, err := request.Artifacts.Store(ctx, request.Job, result.CaseID, kind, path)
+	if err != nil || ref == nil {
+		result.Verdict, result.Score, result.Message = judge.VerdictSystemError, 0, "store artifact failed"
+		return
+	}
+	switch kind {
+	case "output":
+		result.OutputFile = ref
+	case "feed":
+		result.FeedFile = ref
+	case "stageAOutput":
+		result.StageAOutputFile = ref
+	case "stderr":
+		result.StderrFile = ref
+	case "checkerOutput":
+		result.CheckerOutputFile = ref
+	}
+}
+
+func artifactContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, 30*time.Second)
+}
+
+func storeCheckerMessage(ctx context.Context, request Request, result *judge.CaseResult, dir string) {
+	if request.Artifacts == nil || result.CheckerMessage == "" {
+		return
+	}
+	path := filepath.Join(dir, "checker-output")
+	if err := os.WriteFile(path, []byte(result.CheckerMessage), 0600); err != nil {
+		result.Verdict, result.Score, result.Message = judge.VerdictSystemError, 0, "store artifact failed"
+		return
+	}
+	storeCaseArtifact(ctx, request, result, "checkerOutput", path)
 }
 
 // wireText ensures JSON encoding cannot expand invalid UTF-8 beyond the

@@ -135,6 +135,39 @@ sudo bash /home/cyril/HsOJ/judger/deploy/stage.sh \
 
 **必须等账户创建及验证成功后再继续。** 新权限允许读取对象，禁止列举及账户管理；创建与授权记录写入 `minio-account.json.operations.jsonl`，不记录密码。重复执行时先核对部署包身份和凭据，保留已加载的管理员凭据、Worker 凭据及日志；只有缺失的创建或授权步骤会继续执行。维护工具更新时，旧程序保存在暂存目录的 `.stage-history` 中；不会重新设置已有账户的密码。不同部署包、不同权限策略或无法确认来源的同名账户会中止并保留现场。
 
+### 专用评测工件桶
+
+部署包另外生成权限为 `0600` 的 `artifact-minio.json`。它复用现有 Worker 凭据，并包含独立的 `hsoj-judge-artifact-api` IAM 用户密钥；该用户只供 API 的第二个工件客户端和专用工件备份配置使用。既有 API 身份及其主桶权限保持原样。`load-minio-admin.py` 会把已加载的 MinIO 管理员凭据同步到该文件，同时在 `.stage-history` 保存原文件副本。不要把任何密钥写入命令参数或终端输出。
+
+```bash
+bundle=/var/lib/hsoj-maintenance/staging/hardening-2026-10-14
+sudo "$bundle/minio-account" artifact-plan "$bundle/artifact-minio.json"
+```
+
+`artifact-plan` 只检查固定桶名和配置字段，不连接 MinIO。以下命令只会在确认现有 Worker 是普通非管理员用户后，为其附加写策略；并且仅在专用 API 工件 IAM 用户不存在时创建该用户，不会重置既有密钥或接管未知同名账户。它创建 `hsoj-judge-artifacts` 桶及两个精确策略。API 工件用户只有该桶的读取/列举权限，原有 API 身份及 `hsoj-files` 权限保持不变。它幂等续跑，操作日志不含凭据。**仅在经过审阅的维护窗口手工执行；此命令不会由普通主机切换脚本调用。**
+
+```bash
+sudo "$bundle/minio-account" artifact-provision "$bundle/artifact-minio.json"
+sudo "$bundle/minio-account" artifact-verify "$bundle/artifact-minio.json"
+```
+
+Worker 新策略只允许在 `arn:aws:s3:::hsoj-judge-artifacts/*` 上执行 `s3:PutObject` 与 SDK 分片上传清理所需的 `s3:AbortMultipartUpload`；专用 API 工件身份允许该桶的 `s3:GetObject`、桶级 `s3:GetBucketLocation` 和 `s3:ListBucket`。列桶权限仅供专用工件备份任务扫描该桶；不允许写入/删除工件或管理桶。Worker 不获得工件读取、列举、删除权限。策略冲突会保留现场并停止。桶及策略在切换 Worker 协议前先行准备；完整保留所有尚未完成的评测请求和 pending job entries。
+
+新 Worker 二进制可以先安全暂存：`install-release.py --stage-only` 只验证并复制不可变 release，不改 `current` 链接或 systemd 服务。跨协议切换时使用 `--activate-stopped --expected-current <旧 release 名>`；该模式要求 Worker 的 `ActiveState=inactive` 且 `MainPID=0`。若新 Worker 启动失败，它会恢复旧 release 链接但保持服务停止，不会自动启动旧协议 Worker。
+
+```bash
+sudo python3 /home/cyril/HsOJ/judger/deploy/install-release.py --stage-only \
+  /var/lib/hsoj-maintenance/staging/hardening-2026-10-14/release
+# 由维护人员核对当前链接的 release 名后填写，不能从过期记录复制：
+sudo python3 /home/cyril/HsOJ/judger/deploy/install-release.py --activate-stopped \
+  --expected-current <旧 release 名> \
+  /var/lib/hsoj-maintenance/staging/hardening-2026-10-14/release
+```
+
+协议切换按此顺序执行：停止旧 Worker；等待旧 API 将结果流 lag 和 PEL 都处理到 0；停止旧 API；以 PostgreSQL owner 在单事务中运行 result v4 schema migration；启动新 API 并通过健康检查；最后只从已暂存 release 激活 Worker。不要删除、确认或重建待处理 jobs 与幂等键。任何步骤失败都保持 Worker 停止，人工按数据库/API 协议状态决定恢复步骤。
+
+评测工作目录当前使用 `/var/lib/hsoj-judge/work`，它位于 2 GiB 的 `/var/lib/hsoj-judge` tmpfs；最大 8 个并发、每文件上限 512 MiB 时，临时工作区可能耗尽该 tmpfs。可将 `JUDGE_WORK_ROOT` 改为独立磁盘支持路径 `/var/lib/hsoj-judge-work`（本机 ext4 上、位于 tmpfs 挂载之外）：保持父目录 root 所有，创建子目录归 `hsoj-judge:hsoj-judge` 且模式 `0700`，再更新 `judge.env`。避免使用可能受启动清理策略影响的 `/var/tmp`。完成的作业目录由 Worker 清理；异常退出遗留的目录只能在确认 Worker 已停止后清理。`/var/lib/isolate` 仍是绑定到 `/var/lib/hsoj-judge/boxes` 的 tmpfs，保持现有 isolate 配置及权限；它不会因工作目录迁移而变成磁盘目录，隔离沙箱自身的临时文件仍受其 tmpfs 容量限制。
+
 管理员读取脚本支持 `/etc/default/minio` 中的 `MINIO_ROOT_USER`、`MINIO_ROOT_PASSWORD` 及相应 `_FILE` 配置，也会继续读取 `MINIO_CONFIG_ENV_FILE` 指向的环境文件；限制层数并检查循环引用，不执行 shell 表达式。本机实际凭据来自 `/etc/minio/config.env`。若服务后来使用其他凭据来源，先在 root 独占的 `minio-account.json` 中配置正确管理员身份，再重新执行 `stage.sh`；不要改 Worker 身份字段。创建中途失败时保留账户与记录，使用同一部署包续跑。
 
 若只是管理员凭据读取失败、账户尚未创建，可用以下命令编辑私人设置并继续；密码留在本机文件中：

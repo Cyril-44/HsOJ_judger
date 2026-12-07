@@ -67,9 +67,22 @@ func (b *FileBuild) Cleanup() error {
 }
 
 type FileResult struct {
-	Build   *FileBuild
-	Failure FailureKind
-	Message string
+	Build          *FileBuild
+	Failure        FailureKind
+	Message        string
+	DiagnosticPath string
+	cleanupRoot    string
+}
+
+// Cleanup removes a retained compiler diagnostic workspace, if any. Successful
+// build workspaces remain owned by FileBuild.Cleanup.
+func (r *FileResult) Cleanup() error {
+	if r.cleanupRoot == "" {
+		return nil
+	}
+	root := r.cleanupRoot
+	r.cleanupRoot = ""
+	return os.RemoveAll(root)
 }
 
 type FileService struct {
@@ -219,8 +232,13 @@ func (s FileService) Compile(ctx context.Context, request FileRequest) FileResul
 			return FileResult{Failure: FailureSandbox, Message: message}
 		}
 		if res.ExitCode != 0 {
-			_ = build.Cleanup()
-			return FileResult{Failure: FailureCompileError, Message: message}
+			diagnosticPath := selectCompilerDiagnostic(stderrPath, stdoutPath)
+			if diagnosticPath == "" {
+				_ = build.Cleanup()
+				return FileResult{Failure: FailureCompileError, Message: message}
+			}
+			return FileResult{Failure: FailureCompileError, Message: message,
+				DiagnosticPath: diagnosticPath, cleanupRoot: workspace}
 		}
 		if res.Err != nil {
 			_ = build.Cleanup()
@@ -262,6 +280,24 @@ func (s FileService) Compile(ctx context.Context, request FileRequest) FileResul
 	build.Executable = executable
 	build.Run = substitute(def.Run, map[string]string{"source": source, "binary": executable})
 	return FileResult{Build: &build, Failure: FailureNone}
+}
+
+// selectCompilerDiagnostic prefers raw stderr and falls back to stdout when a
+// compiler reports its errors there. The files remain in the private build
+// workspace and are later read through safefile by the artifact store.
+func selectCompilerDiagnostic(stderrPath, stdoutPath string) string {
+	for _, path := range []string{stderrPath, stdoutPath} {
+		file, err := safefile.Open(path)
+		if err != nil {
+			continue
+		}
+		info, statErr := file.Stat()
+		_ = file.Close()
+		if statErr == nil && info.Size() > 0 {
+			return path
+		}
+	}
+	return ""
 }
 
 func (s FileService) language(name string) (Language, bool) {

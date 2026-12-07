@@ -90,8 +90,11 @@ func TestSharedSourceRunsTwiceCompilesOnceAndKeepsArtifacts(t *testing.T) {
 		t.Fatalf("result=%+v", result)
 	}
 	c := result.CaseResults[0]
-	if c.StageAOutput != "10\n" || c.Output != "11\n" || c.Feed != "" || !strings.Contains(c.Stderr, "[A]\nA diagnostic") || !strings.Contains(c.Stderr, "[B]\nB diagnostic") {
+	if string(b.store.artifact(c.StageAOutputFile)) != "10\n" || string(b.store.artifact(c.OutputFile)) != "11\n" || c.FeedFile != nil || !strings.Contains(string(b.store.artifact(c.StderrFile)), "A diagnostic") || !strings.Contains(string(b.store.artifact(c.StderrFile)), "B diagnostic") {
 		t.Fatalf("artifacts=%+v", c)
+	}
+	if b.store.upload(c.StageAOutputFile).kind != "stageAOutput" || b.store.upload(c.OutputFile).kind != "output" {
+		t.Fatalf("communication artifacts used unexpected kinds: A=%+v B=%+v", b.store.upload(c.StageAOutputFile), b.store.upload(c.OutputFile))
 	}
 	if runner.compiles != 1 || runner.phases != 2 || runner.directories[0] == runner.directories[1] {
 		t.Fatalf("compiles=%d phases=%d directories=%v", runner.compiles, runner.phases, runner.directories)
@@ -113,7 +116,7 @@ func TestCommunicationStopsAfterFailedA(t *testing.T) {
 	request.Compiler.Runner = runner
 	request.GroupRunner = runner
 	result := (CommunicationExecutor{}).Execute(context.Background(), request)
-	if result.Verdict != judge.VerdictWrongAnswer || result.CaseResults[0].StageAOutput != "0\n" {
+	if result.Verdict != judge.VerdictWrongAnswer || string(b.store.artifact(result.CaseResults[0].StageAOutputFile)) != "0\n" {
 		t.Fatalf("phases=%d result=%+v", runner.phases, result)
 	}
 }
@@ -124,7 +127,7 @@ func TestLinkedSourceCompilationReturnsCE(t *testing.T) {
 	b.job.Config.Interactor = &judge.FileRef{FileID: b.addFile(judge.FileInteractor, []byte(twoPhaseInteractor))}
 	b.job.Config.Communication = &judge.CommunicationConfig{Mode: judge.CommunicationSingleSource, Harness: &judge.FileRef{FileID: b.addFile(judge.FileHarness, []byte("int main(){}"))}}
 	result := runRequest(t, b.job2(), b.store)
-	if result.Verdict != judge.VerdictCompileError || result.CompileError == "" || result.Message == "" || result.CaseResults[0].CheckerMessage != "" {
+	if result.Verdict != judge.VerdictCompileError || result.CompileFile == nil || result.CaseResults[0].CheckerMessage != "" {
 		t.Fatalf("result=%+v", result)
 	}
 }
@@ -181,7 +184,7 @@ int main(){char phase;std::string value;if(!(std::cin>>phase>>value))return 1;if
 #include <fstream>
 int main(int argc,char** argv){registerInteraction(4,argv);std::string expected=inf.readToken();std::cout<<"A "<<expected<<std::endl;std::string actual=ouf.readToken();if(actual!=expected)quitf(_wa,"A lost data");std::ifstream fromB(argv[4]);std::ofstream toB(argv[5]);toB<<"B "<<actual<<std::endl;int result;if(!(fromB>>result)||result!=ans.readInt())quitf(_wa,"B lost data");quitf(_ok,"complete state transferred");}`))}
 	result := runRequest(t, b.job2(), b.store)
-	if result.Verdict != judge.VerdictAccepted || result.CaseResults[0].StageAOutput != payload+"\n" {
+	if result.Verdict != judge.VerdictAccepted || string(b.store.artifact(result.CaseResults[0].StageAOutputFile)) != payload+"\n" {
 		t.Fatalf("large transfer failed: %+v", result)
 	}
 }
@@ -206,7 +209,7 @@ func TestRealIsolateCommunicationPipes(t *testing.T) {
 		t.Fatalf("isolated communication failed: %+v", result)
 	}
 	c := result.CaseResults[0]
-	if c.StageAOutput != "10\n" || c.Output != "11\n" || c.StageATimeMS == nil || c.StageBTimeMS == nil {
+	if string(b.store.artifact(c.StageAOutputFile)) != "10\n" || string(b.store.artifact(c.OutputFile)) != "11\n" || c.StageATimeMS == nil || c.StageBTimeMS == nil {
 		t.Fatalf("isolated streams missing: %+v", c)
 	}
 }

@@ -35,6 +35,7 @@ def load(stage, source=None, env_path="/etc/default/minio"):
         fields = ("admin_access_key", "admin_secret_key")
         if all(settings.get(key) for key in fields) and any(settings.get(key) != original.get(key) for key in fields):
             print("Reusing administrator credentials already stored in the private stage")
+            load_artifact_admin(stage, settings)
             return
     env = server_environment(env_path)
     for name, field in (("MINIO_ROOT_USER", "admin_access_key"), ("MINIO_ROOT_PASSWORD", "admin_secret_key")):
@@ -65,6 +66,36 @@ def load(stage, source=None, env_path="/etc/default/minio"):
         if os.path.exists(temporary):
             os.unlink(temporary)  # Only our incomplete temporary write.
     print("Administrator credentials loaded privately from the existing MinIO service configuration")
+    load_artifact_admin(stage, settings)
+
+
+def load_artifact_admin(stage, source_settings):
+    path = Path(stage) / "artifact-minio.json"
+    if not path.exists():
+        return
+    artifact = json.loads(path.read_text())
+    artifact["admin_access_key"] = source_settings["admin_access_key"]
+    artifact["admin_secret_key"] = source_settings["admin_secret_key"]
+    previous = path.read_bytes()
+    history = path.parent / ".stage-history"
+    history.mkdir(mode=0o700, exist_ok=True)
+    backup = history / ("artifact-admin-" + hashlib.sha256(previous).hexdigest() + ".json")
+    if not backup.exists():
+        with backup.open("xb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(previous)
+            handle.flush()
+            os.fsync(handle.fileno())
+    descriptor, temporary = tempfile.mkstemp(prefix=".artifact-admin-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w") as handle:
+            handle.write(json.dumps(artifact, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 if __name__ == "__main__":

@@ -49,11 +49,11 @@ go run ./cmd/judge-worker
 
 ## 接入与可靠性
 
-使用 **schema version 3**，与 v2 完全不兼容（v2 的 `transfer` 块与本地路径资产引用已移除）。任务消息为 `judge.job`（XADD 字段 `schema_version=3`、`message_type`、`payload`，payload 即 Job 对象本身，严禁二次信封包装），结果消息为 `judge.job_result`，完整字段见 [协议定义](api/judge-protocol.schema.json)。
+使用 **Job/Progress schema version 3** 和 **terminal Result schema version 4**，与 v2 完全不兼容（v2 的 `transfer` 块与本地路径资产引用已移除）。任务消息 `judge.job` 与进度消息 `judge.job_progress` 使用 `schema_version=3`；终态 `judge.job_result` 使用 `schema_version=4`。Redis Stream 的 `payload` 是领域对象本身，不再二次包装；完整字段见 [协议定义](api/judge-protocol.schema.json)。
 
 **文件传输（v3）**：所有文件以 uuid 文件表 + 对象存储指针交付——`storage = {kind:"minio", endpoint, bucket, use_ssl}`（非机密）+ `files[] = {id, kind, object_key, sha256, bytes}`；Worker 用自己的 S3 凭据（`JUDGE_S3_*` 环境变量，绝不进 job）经 GetObject 拉取并校验 sha256/bytes。所有 config/测试点引用均为 `file_id`，强校验存在性与 kind 匹配。 对象键严格等于文件 UUID，分类和版本只由后端数据库管理。
 
-畸形消息进死信流 `oj:judge:dead`（保留原始 payload（最多 64KiB）与原因）；结果成功写入 `oj:judge:results` 后才 ACK 输入。case 级附带完整 `output`/`feed`/`stage_a_output`，结果传输不设单文件 64KiB 或整任务 1MiB 截断预算；API 为每个文件独立生成最多 1KiB 预览，下载保留完整内容。生产评测使用 isolate 隔离进程，禁用网络并限制资源。
+**评测产物（Result v4）**：`output_file`、`feed_file`、`stage_a_output_file`、`stderr_file`、`checker_output_file` 和顶层 `compile_file` 使用 `{id, bytes, sha256}` 引用私有 MinIO bucket；Redis 只携带有限大小的引用和元数据，不携带产物字节。对象 key 是随机 UUID，不是业务文件表 key，也没有公开 URL。对象元数据为 `hsoj-job-id`、`hsoj-run-id`、`hsoj-attempt`、`hsoj-case-id`（编译产物不带 case id）、`hsoj-kind` 和 `hsoj-sha256`；kind 为 `output`、`feed`、`stageAOutput`、`stderr`、`checkerOutput`、`compileOutput`。`JUDGE_ARTIFACT_BUCKET` 默认 `hsoj-judge-artifacts`，必须预先创建为私有 bucket，并与 `JUDGE_S3_BUCKET`（输入文件 bucket）分开；读写仍使用 Worker 固定 endpoint 和专用凭据。单个产物最多 512 MiB；编译器沙箱输出上限为 64 MiB，因此 `compile_file` 最多 64 MiB。`message` 和 `checker_message` 保留最多 4 KiB 的诊断文字，截断标志继续描述输出捕获状态。畸形消息进入死信流 `oj:judge:dead`（原始 payload 最多 64 KiB）；只有终态结果成功写入 `oj:judge:results` 后才 ACK 输入。生产评测使用 isolate 隔离进程，禁用网络并限制资源。
 
 结果按 `job_id:run_id:attempt` 幂等发布，写入结果或死信后才确认任务。发布失败的任务保留待重试，空闲任务会被自动回收。
 
@@ -85,10 +85,10 @@ C、Go、Python 3、Pascal）；工具链要求和隔离验证见 [语言支持]
 A 退出后 Worker 才启动 B。单次模式使用普通交互协议，仅运行一次。
 
 普通交互题的 `tests[].record_interaction` 默认开启。记录关闭后直接使用
-既有管道；开启时在现有转发协程中记录完整文本，不增加捕获文件
-或协程。输出资源限制仍由沙箱执行，记录与传输不另设截断预算。
+既有管道；开启时在现有转发协程中记录文本，最终产物写入私有对象存储。
+输出资源限制仍由沙箱执行；产物上传使用固定分块和超时。
 整次任务没有固定超时，测试点按题目/Subtask 配置限时；取消或失去租约仍终止任务。
-CE/UKE 使用 `message`（CE 另有 `compile_error`），不写入 checker。
+CE/UKE 使用 `message`；CE 的原始编译日志通过 `compile_file` 引用，不写入 checker。
 
 完整架构、三种提交模式及交互器示例见配套 API 仓库的
 `docs/communication.md`。API、前端和 Worker 须一起更新。

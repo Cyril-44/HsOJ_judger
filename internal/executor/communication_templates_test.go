@@ -53,14 +53,14 @@ func TestCommunicationTemplates(t *testing.T) {
 			for i, name := range names {
 				c := result.CaseResults[i]
 				if c.Verdict != judge.VerdictAccepted || c.Score != 100 ||
-					c.Output != string(communicationTemplate(t, "expected/"+name+".b.out")) {
+					string(b.store.artifact(c.OutputFile)) != string(communicationTemplate(t, "expected/"+name+".b.out")) {
 					t.Fatalf("testcase %s: %+v", name, c)
 				}
 				if mode == judge.CommunicationSingleSource {
-					if c.StageATimeMS != nil || c.StageBTimeMS != nil || c.StageAOutput != "" {
+					if c.StageATimeMS != nil || c.StageBTimeMS != nil || c.StageAOutputFile != nil {
 						t.Fatalf("single mode ran multiple processes: %+v", c)
 					}
-				} else if c.StageAOutput != string(communicationTemplate(t, "expected/"+name+".a.out")) || c.StageATimeMS == nil || c.StageBTimeMS == nil || c.TimeMS != *c.StageATimeMS+*c.StageBTimeMS {
+				} else if string(b.store.artifact(c.StageAOutputFile)) != string(communicationTemplate(t, "expected/"+name+".a.out")) || c.StageATimeMS == nil || c.StageBTimeMS == nil || c.TimeMS != *c.StageATimeMS+*c.StageBTimeMS {
 					t.Fatalf("A/B data missing: %+v", c)
 				}
 			}
@@ -87,10 +87,10 @@ func TestCommunicationTemplatesWrongReplies(t *testing.T) {
 			if !strings.Contains(c.CheckerMessage, "Phase "+phase+": expected") {
 				t.Fatalf("missing phase diagnosis: %+v", c)
 			}
-			if phase == "A" && (c.StageAOutput != "0\n" || c.Output != "") {
+			if phase == "A" && (string(b.store.artifact(c.StageAOutputFile)) != "0\n" || string(b.store.artifact(c.OutputFile)) != "") {
 				t.Fatalf("A failure did not retain output and stop B: %+v", c)
 			}
-			if phase == "B" && (c.StageAOutput != "42\n" || c.Output != "0\n") {
+			if phase == "B" && (string(b.store.artifact(c.StageAOutputFile)) != "42\n" || string(b.store.artifact(c.OutputFile)) != "0\n") {
 				t.Fatalf("B failure did not retain both outputs: %+v", c)
 			}
 		})

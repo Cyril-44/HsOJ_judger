@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,53 @@ import uuid
 PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT / "deploy"))
 from prepare import dotenv
+
+
+def read_s3_http_body(reader, headers):
+    """Decode HTTP transfer framing, leaving any S3 aws-chunked framing intact."""
+    if "chunked" not in headers.get("Transfer-Encoding", "").lower():
+        return reader.read(int(headers.get("Content-Length", "0")))
+    body = bytearray()
+    while True:
+        line = reader.readline()
+        if not line.endswith(b"\r\n"):
+            raise ValueError("invalid HTTP chunk header")
+        try:
+            size = int(line[:-2].split(b";", 1)[0], 16)
+        except ValueError as error:
+            raise ValueError("invalid HTTP chunk size") from error
+        if size == 0:
+            while reader.readline() not in (b"\r\n", b""):
+                pass
+            break
+        chunk = reader.read(size)
+        if len(chunk) != size or reader.read(2) != b"\r\n":
+            raise ValueError("truncated HTTP chunk")
+        body.extend(chunk)
+    return bytes(body)
+
+
+def decode_s3_aws_chunks(data):
+    """Decode S3's signed payload framing after HTTP transfer decoding."""
+    body = bytearray()
+    offset = 0
+    while True:
+        end = data.find(b"\r\n", offset)
+        if end < 0:
+            raise ValueError("invalid S3 chunk header")
+        try:
+            size = int(data[offset:end].split(b";", 1)[0], 16)
+        except ValueError as error:
+            raise ValueError("invalid S3 chunk size") from error
+        offset = end + 2
+        if size == 0:
+            break
+        chunk = data[offset:offset + size]
+        if len(chunk) != size or data[offset + size:offset + size + 2] != b"\r\n":
+            raise ValueError("truncated S3 chunk")
+        body.extend(chunk)
+        offset += size + 2
+    return bytes(body)
 
 
 def stop_child(process):
@@ -46,7 +94,7 @@ def verify(release_path="/opt/hsoj-judge/current"):
     installed = dotenv("/etc/hsoj/judge.env")
     destination = Path("/var/lib/hsoj-maintenance/hardening-2026-10-14") / ("verification-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8])
     destination.mkdir(mode=0o700)
-    objects, expected, results, modes = {}, {}, {}, {}
+    objects, artifact_objects, expected, results, modes, result_versions = {}, {}, {}, {}, {}, {}
     os.umask(0o077)
 
     class Objects(BaseHTTPRequestHandler):
@@ -60,6 +108,8 @@ def verify(release_path="/opt/hsoj-judge/current"):
             request = urlsplit(self.path)
             if request.query == "location=":
                 data = b'<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>'
+            elif request.path.startswith("/fixture-artifacts/"):
+                data = artifact_objects.get(request.path.removeprefix("/fixture-artifacts/"))
             else:
                 data = objects.get(request.path.removeprefix("/fixture/"))
             if data is None:
@@ -73,6 +123,31 @@ def verify(release_path="/opt/hsoj-judge/current"):
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(data)
+
+        def do_PUT(self):
+            request = urlsplit(self.path)
+            if not request.path.startswith("/fixture-artifacts/"):
+                self.send_error(403)
+                return
+            object_id = request.path.removeprefix("/fixture-artifacts/")
+            try:
+                data = read_s3_http_body(self.rfile, self.headers)
+            except ValueError:
+                self.send_error(400)
+                return
+            if self.headers.get("X-Amz-Content-Sha256", "").startswith("STREAMING-AWS4-HMAC-SHA256-PAYLOAD"):
+                if not data and self.headers.get("X-Amz-Decoded-Content-Length") == "0":
+                    data = b""
+                else:
+                    try:
+                        data = decode_s3_aws_chunks(data)
+                    except ValueError:
+                        self.send_error(400)
+                        return
+            artifact_objects[object_id] = data
+            self.send_response(200)
+            self.send_header("ETag", '"local-artifact"')
+            self.end_headers()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Objects)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -121,6 +196,7 @@ def verify(release_path="/opt/hsoj-judge/current"):
             env.update(JUDGE_LANGUAGES=str(release / "configs/languages/languages.json"), JUDGE_TESTLIB_DIR=str(release / "assets/testlib"), REDIS_URL="unix://hsoj-judge:" + password + "@" + str(socket),
                        JUDGE_S3_ENDPOINT=endpoint, JUDGE_S3_BUCKET="fixture", JUDGE_S3_USE_SSL="false",
                        JUDGE_S3_ACCESS_KEY="local-fixture-user", JUDGE_S3_SECRET_KEY="local-fixture-secret",
+                       JUDGE_ARTIFACT_BUCKET="fixture-artifacts",
                        JUDGE_WORK_ROOT=str(root / "jobs"), JUDGE_COMPILE_CACHE=str(root / "cache"),
                        JUDGE_SANDBOX="isolate", JUDGE_ISOLATE="/usr/bin/isolate", JUDGE_ISOLATE_BOX_BASE="980",
                        JUDGE_CONSUMER="installed-worker-check", JUDGE_MAX_CONCURRENT_CASES="1")
@@ -248,6 +324,7 @@ int main(int argc, char** argv) {
                         continue
                     item = json.loads(envelope["payload"])
                     results[item["job_id"]] = item
+                    result_versions[item["job_id"]] = envelope.get("schema_version")
                 if time.monotonic() > deadline:
                     raise RuntimeError("Timed out waiting for fixture results")
                 time.sleep(0.05)
@@ -261,16 +338,37 @@ int main(int argc, char** argv) {
                 print(identity, actual, flush=True)
                 if actual != verdict:
                     raise RuntimeError("Unexpected fixture verdict: " + identity + " expected=" + verdict + " actual=" + actual)
+                item = results[identity]
+                if result_versions.get(identity) != "4":
+                    raise RuntimeError("Terminal result used a schema version other than 4")
+                for case in item.get("case_results", []):
+                    for legacy in ("output", "feed", "stage_a_output", "stderr"):
+                        if legacy in case:
+                            raise RuntimeError("Terminal result embedded legacy artifact bytes: " + legacy)
+                if "compile_error" in item:
+                    raise RuntimeError("Terminal result embedded inline compiler diagnostics")
+                if verdict == "compile_error":
+                    ref = item.get("compile_file")
+                    if not ref or artifact_objects.get(ref["id"]) is None:
+                        raise RuntimeError("Compiler artifact reference was not stored")
+                    data = artifact_objects[ref["id"]]
+                    if len(data) != ref["bytes"] or hashlib.sha256(data).hexdigest() != ref["sha256"]:
+                        raise RuntimeError("Compiler artifact metadata did not match its stored bytes")
                 mode = modes[identity]
-                if mode in ("ide-run-only", "ide-empty-answer") and results[identity]["case_results"][0].get("output") != "3\n":
-                    raise RuntimeError("Run-only output was not retained")
+                if mode == "ide-run-only":
+                    ref = item["case_results"][0].get("output_file")
+                    if not ref or artifact_objects.get(ref["id"]) != b"3\n":
+                        raise RuntimeError("Run-only output artifact was not retained")
                 if mode.startswith("interactive"):
-                    case = results[identity]["case_results"][0]
+                    case = item["case_results"][0]
                     if mode == "interactive-no-record":
-                        if case.get("output") or case.get("feed"):
+                        if case.get("output_file") or case.get("feed_file"):
                             raise RuntimeError("Disabled interaction recording retained content")
-                    elif verdict == "accepted" and (case.get("output") != "PING\n" or case.get("feed") != "PING\n"):
-                        raise RuntimeError("Interaction output/feed were not captured")
+                    elif verdict == "accepted":
+                        for name in ("output_file", "feed_file"):
+                            ref = case.get(name)
+                            if not ref or artifact_objects.get(ref["id"]) != b"PING\n":
+                                raise RuntimeError("Interaction output/feed artifacts were not captured")
             print("Installed worker: " + str(len(fixtures)) + " real-isolate verdicts, role-limited Redis delivery and job acknowledgement verified")
     finally:
         server.shutdown()

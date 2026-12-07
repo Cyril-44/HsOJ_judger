@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
 			result := (OutputOnlyExecutor{}).Execute(request.Context, request)
 			want := []judge.Verdict{judge.VerdictAccepted, judge.VerdictAccepted, judge.VerdictWrongAnswer}
 			for i, verdict := range want {
-				if result.CaseResults[i].Verdict != verdict || result.CaseResults[i].Output != []string{"10\n", "20\n", "20\n"}[i] {
+				if result.CaseResults[i].Verdict != verdict || string(b.store.artifact(result.CaseResults[i].OutputFile)) != []string{"10\n", "20\n", "20\n"}[i] {
 					t.Fatalf("case %d: %+v", i, result.CaseResults[i])
 				}
 			}
@@ -81,7 +81,7 @@ func TestOutputOnlyMissingAnswerIsWrongAnswerNotEmptyFile(t *testing.T) {
 		if item.Verdict != want {
 			t.Fatalf("case %d: %+v", i, item)
 		}
-		if i >= 2 && (item.Score != 0 || item.Output != "" || item.Message != "required answer file was not submitted") {
+		if i >= 2 && (item.Score != 0 || item.OutputFile != nil || item.Message != "required answer file was not submitted") {
 			t.Fatalf("missing answer produced fabricated output: %+v", item)
 		}
 	}

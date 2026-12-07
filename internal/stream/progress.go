@@ -33,7 +33,7 @@ func (p RedisPublisher) publishProgress(ctx context.Context, progress judge.JobP
 		return err
 	}
 	if lease != nil {
-		return publishProgressScript.Run(ctx, p.Client, []string{lease.Stream}, p.Stream, judge.SchemaVersion, judge.MessageTypeJobProgress, string(body), lease.Group, lease.Consumer, lease.MessageID).Err()
+		return publishProgressScript.Run(ctx, p.Client, []string{lease.Stream}, p.Stream, judge.SchemaVersion, judge.MessageTypeJobProgress, body, lease.Group, lease.Consumer, lease.MessageID).Err()
 	}
-	return p.Client.XAdd(ctx, &redis.XAddArgs{Stream: p.Stream, Values: map[string]any{"schema_version": judge.SchemaVersion, "message_type": judge.MessageTypeJobProgress, "payload": string(body)}}).Err()
+	return p.Client.XAdd(ctx, &redis.XAddArgs{Stream: p.Stream, Values: map[string]any{"schema_version": judge.SchemaVersion, "message_type": judge.MessageTypeJobProgress, "payload": body}}).Err()
 }

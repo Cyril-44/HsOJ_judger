@@ -2,17 +2,99 @@ package security
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
 	"github.com/cyril/HsOJ_judger/internal/object"
 	judgeruntime "github.com/cyril/HsOJ_judger/internal/runtime"
+	"github.com/cyril/HsOJ_judger/internal/safefile"
 	"github.com/cyril/HsOJ_judger/internal/stream"
+	"github.com/google/uuid"
 )
+
+type fileArtifactFixture struct {
+	root  string
+	mu    sync.Mutex
+	paths map[string]string
+}
+
+func newFileArtifactFixture(t *testing.T) *fileArtifactFixture {
+	t.Helper()
+	return &fileArtifactFixture{root: t.TempDir(), paths: make(map[string]string)}
+}
+
+func (f *fileArtifactFixture) Store(_ context.Context, _ judge.Job, _ string, _ string, sourcePath string) (*judge.ArtifactRef, error) {
+	source, err := safefile.Open(sourcePath)
+	if err != nil {
+		return nil, err
+	}
+	defer source.Close()
+	info, err := source.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > judge.MaxObjectBytes {
+		return nil, fmt.Errorf("invalid fixture artifact size")
+	}
+	id := uuid.NewString()
+	path := filepath.Join(f.root, id)
+	dest, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, err
+	}
+	hash := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(dest, hash), io.LimitReader(source, info.Size()+1))
+	closeErr := dest.Close()
+	if copyErr != nil {
+		return nil, copyErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if written != info.Size() {
+		return nil, fmt.Errorf("fixture artifact size changed")
+	}
+	f.mu.Lock()
+	f.paths[id] = path
+	f.mu.Unlock()
+	return &judge.ArtifactRef{ID: id, Bytes: written, SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
+}
+
+func (f *fileArtifactFixture) Read(ref *judge.ArtifactRef) ([]byte, error) {
+	if ref == nil {
+		return nil, fmt.Errorf("missing artifact reference")
+	}
+	f.mu.Lock()
+	path := f.paths[ref.ID]
+	f.mu.Unlock()
+	if path == "" {
+		return nil, fmt.Errorf("unknown fixture artifact")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, ref.Bytes+1))
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	if int64(len(data)) != ref.Bytes || hex.EncodeToString(sum[:]) != ref.SHA256 {
+		return nil, fmt.Errorf("fixture artifact verification failed")
+	}
+	return data, nil
+}
 
 func outputFixture(sourceText, answerText string) (judge.Job, *objectFixture) {
 	fixture := &objectFixture{}
@@ -25,36 +107,45 @@ func outputFixture(sourceText, answerText string) (judge.Job, *objectFixture) {
 	return job, fixture
 }
 
-func TestCompleteResultPreservesLargeOutputForEveryCase(t *testing.T) {
+func TestCompleteResultStoresLargeOutputOutsideRedisPayload(t *testing.T) {
 	text := strings.Repeat("x", 170_000)
 	job, fixture := outputFixture(text, text)
+	artifacts := newFileArtifactFixture(t)
 	for i := 1; i < 100; i++ {
 		job.Tests = append(job.Tests, judge.TestCase{CaseID: fmt.Sprintf("case-%d", i), Answer: job.Files[1].ID, Submission: job.Tests[0].Submission})
 	}
-	service := judgeruntime.JudgeService{Objects: object.NewRegistry(fixture), WorkRoot: t.TempDir()}
+	service := judgeruntime.JudgeService{Objects: object.NewRegistry(fixture), Artifacts: artifacts, WorkRoot: t.TempDir()}
 	result := service.Judge(context.Background(), job)
 	if result.Verdict != judge.VerdictAccepted || result.Score != 100 || len(result.CaseResults) != 100 {
 		t.Fatalf("budget changed result identity/grade: %+v", result)
 	}
 	for _, item := range result.CaseResults {
-		if item.Verdict != judge.VerdictAccepted || item.Score != 100 || item.Output != text || item.OutputTruncated {
-			t.Fatal("text budget changed a case score")
+		if item.Verdict != judge.VerdictAccepted || item.Score != 100 || item.OutputFile == nil || item.OutputTruncated {
+			t.Fatal("artifact storage changed a case score or omitted its reference")
 		}
+	}
+	first, err := artifacts.Read(result.CaseResults[0].OutputFile)
+	if err != nil || string(first) != text {
+		t.Fatalf("stored first output did not round trip: %v", err)
 	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(encoded) < 17_000_000 {
-		t.Fatalf("large result was clipped: %d result bytes", len(encoded))
+	if len(encoded) > 1<<20 || strings.Contains(string(encoded), `"output":`) || strings.Contains(string(encoded), `"feed":`) {
+		t.Fatalf("result retained inline bytes or exceeded metadata budget: %d bytes", len(encoded))
 	}
 	envelope, err := stream.EncodeResult(result)
 	if err != nil {
 		t.Fatal(err)
 	}
 	parsed, err := stream.ParseResult(envelope)
-	if err != nil || parsed.CaseResults[99].Output != text {
+	if err != nil || parsed.CaseResults[99].OutputFile == nil {
 		t.Fatalf("large envelope failed: %v", err)
+	}
+	last, err := artifacts.Read(parsed.CaseResults[99].OutputFile)
+	if err != nil || string(last) != text {
+		t.Fatalf("last referenced output did not round trip: %v", err)
 	}
 	client := isolatedRedis(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -73,11 +164,14 @@ func TestCompleteResultPreservesLargeOutputForEveryCase(t *testing.T) {
 	if err := json.Unmarshal([]byte(messages[0].Values["payload"].(string)), &restored); err != nil {
 		t.Fatal(err)
 	}
-	if len(restored.CaseResults) != 100 || restored.CaseResults[99].Output != text {
-		t.Fatal("large Redis result lost its last case output")
+	if len(restored.CaseResults) != 100 || restored.CaseResults[99].OutputFile == nil {
+		t.Fatal("Redis result lost its last case artifact reference")
 	}
-	if fixture.loads.Load() != 2 {
-		t.Fatalf("repeated cases transferred %d objects", fixture.loads.Load())
+	if _, err := artifacts.Read(restored.CaseResults[99].OutputFile); err != nil {
+		t.Fatalf("Redis artifact reference did not resolve: %v", err)
+	}
+	if fixture.loads.Load() != 101 {
+		t.Fatalf("expected one source transfer and one case-private answer transfer per case; got %d", fixture.loads.Load())
 	}
 }
 

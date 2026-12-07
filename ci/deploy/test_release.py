@@ -83,3 +83,27 @@ class ReleaseActivation(unittest.TestCase):
             event = json.loads((root / "release-history.jsonl").read_text())
             self.assertEqual(event["status"], "rolled_back")
             self.assertEqual(calls[-1], ["systemctl", "start", release.UNIT])
+
+    def test_stopped_cutover_failure_restores_pointer_without_starting_old_worker(self):
+        with tempfile.TemporaryDirectory(prefix="hsoj-stopped-activation-") as temporary:
+            root = Path(temporary)
+            old, new = root / "old", root / "new"
+            old.mkdir()
+            new.mkdir()
+            (root / "current").symlink_to(old)
+            calls = []
+            def systemctl(command, check, **kwargs):
+                calls.append(command)
+                if command[1] == "show":
+                    return subprocess.CompletedProcess(command, 0, "inactive\n" if any("ActiveState" in item for item in command) else "0\n", "")
+                if command[1] == "start":
+                    raise subprocess.CalledProcessError(1, command)
+                return subprocess.CompletedProcess(command, 0, "", "")
+            with patch.object(release, "ROOT", root), patch.object(release.subprocess, "run", systemctl):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    release.activate_stopped(old, new)
+            self.assertEqual((root / "current").resolve(), old)
+            self.assertTrue(new.is_dir())
+            self.assertFalse(any(call[1:] == ["start", release.UNIT] and index > 2 for index, call in enumerate(calls)))
+            event = json.loads((root / "release-history.jsonl").read_text())
+            self.assertEqual(event["status"], "rolled_back_stopped")

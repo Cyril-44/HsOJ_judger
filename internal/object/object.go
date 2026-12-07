@@ -28,6 +28,11 @@ type Loader interface {
 	Load(ctx context.Context, storage judge.StorageSpec, entry judge.FileEntry, destination string) error
 }
 
+// ArtifactStore streams worker-produced files to private object storage.
+type ArtifactStore interface {
+	Store(ctx context.Context, job judge.Job, caseID, kind, path string) (*judge.ArtifactRef, error)
+}
+
 // Registry chooses a storage adapter without leaking backend details into executors.
 type Registry struct {
 	Loaders map[string]Loader

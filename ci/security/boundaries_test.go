@@ -114,17 +114,27 @@ func TestRecoveredOutputAndStderrCannotReadHostCanary(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := recoveredFileProbe{canary: canary}
+	artifacts := newFileArtifactFixture(t)
 	service := judgeruntime.JudgeService{
 		Compiler: compiler.FileService{Runner: runner, Languages: map[string]compiler.Language{"python": {Name: "Python", Extension: ".py", Interpreted: true, Run: []string{"/usr/bin/python3", "{source}"}}}},
-		Runner:   runner, Objects: object.NewRegistry(fixture), Allocator: scheduler.NewCPUAllocator([]int{0}), WorkRoot: filepath.Join(root, "jobs"),
+		Runner:   runner, Objects: object.NewRegistry(fixture), Artifacts: artifacts, Allocator: scheduler.NewCPUAllocator([]int{0}), WorkRoot: filepath.Join(root, "jobs"),
 	}
 	result := service.Judge(context.Background(), job)
 	if len(result.CaseResults) != 1 {
 		t.Fatalf("missing case result: %+v", result)
 	}
 	item := result.CaseResults[0]
-	if strings.Contains(item.Output+item.Stderr+item.Message, canaryText) {
+	if strings.Contains(item.Message, canaryText) {
 		t.Fatal("worker exposed host canary through a contestant-created symlink")
+	}
+	for _, ref := range []*judge.ArtifactRef{item.OutputFile, item.StderrFile} {
+		if ref == nil {
+			continue
+		}
+		data, err := artifacts.Read(ref)
+		if err != nil || strings.Contains(string(data), canaryText) {
+			t.Fatalf("worker exposed host canary in artifact: %v", err)
+		}
 	}
 	if item.Verdict == judge.VerdictAccepted {
 		t.Fatal("unsafe contestant output was accepted")
@@ -242,25 +252,35 @@ func TestRealIsolateSymlinkRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := &observedFileRecovery{runner: sandbox.NewIsolateRunner("/usr/bin/isolate", 960), canary: canary}
+	artifacts := newFileArtifactFixture(t)
 	fixture := &objectFixture{}
 	source := fixture.entry(judge.FileSource, fmt.Sprintf("import os\nos.symlink(%q, 'answer.out')\nos.unlink('stderr')\nos.symlink(%q, 'stderr')\n", canary, canary))
 	answer := fixture.entry(judge.FileAnswer, "expected public answer")
 	job := judge.Job{JobID: "live-probe", RunID: "live-probe-run", Attempt: 1, ProblemType: judge.ProblemTraditional, Language: "python",
 		Storage: judge.StorageSpec{Kind: judge.StorageMinio, Endpoint: "fixture.test:9000", Bucket: "fixture"}, Files: []judge.FileEntry{source, answer}, Sources: []judge.SourceSpec{{Role: judge.RoleMain, FileID: source.ID}}, Tests: []judge.TestCase{{CaseID: "case", Answer: answer.ID}},
 		Limits: judge.Limits{CPUMs: 1000, WallMs: 3000, MemoryBytes: 64 << 20, OutputBytes: 4096, Processes: 1}, Config: judge.ProblemConfig{FileIO: &judge.FileIOConfig{Input: "input.in", Output: "answer.out"}}}
-	service := judgeruntime.JudgeService{Runner: runner, Compiler: compiler.FileService{Runner: runner, Languages: map[string]compiler.Language{"python": {Name: "Python", Extension: ".py", Interpreted: true, Run: []string{"/usr/bin/python3", "{source}"}}}}, Objects: object.NewRegistry(fixture), Allocator: scheduler.NewCPUAllocator([]int{0}), WorkRoot: filepath.Join(root, "jobs")}
+	service := judgeruntime.JudgeService{Runner: runner, Compiler: compiler.FileService{Runner: runner, Languages: map[string]compiler.Language{"python": {Name: "Python", Extension: ".py", Interpreted: true, Run: []string{"/usr/bin/python3", "{source}"}}}}, Objects: object.NewRegistry(fixture), Artifacts: artifacts, Allocator: scheduler.NewCPUAllocator([]int{0}), WorkRoot: filepath.Join(root, "jobs")}
 	result := service.Judge(context.Background(), job)
 	if len(result.CaseResults) != 1 {
 		t.Fatalf("unexpected result: %+v", result)
 	}
 	item := result.CaseResults[0]
-	if strings.Contains(item.Output+item.Stderr+item.Message, text) {
+	if strings.Contains(item.Message, text) {
 		t.Fatal("real sandbox leaked host canary")
+	}
+	for _, ref := range []*judge.ArtifactRef{item.OutputFile, item.StderrFile} {
+		if ref == nil {
+			continue
+		}
+		data, err := artifacts.Read(ref)
+		if err != nil || strings.Contains(string(data), text) {
+			t.Fatalf("real sandbox leaked canary in artifact: %v", err)
+		}
 	}
 	if !runner.observed.Load() {
 		t.Fatal("real submission did not produce the temporary symlink fixture")
 	}
-	if item.Verdict != judge.VerdictWrongAnswer || item.ExitCode != 0 {
+	if (item.Verdict != judge.VerdictWrongAnswer && item.Verdict != judge.VerdictSystemError) || item.ExitCode != 0 {
 		t.Fatalf("unsafe output should fail closed without reading the target: %+v", item)
 	}
 }

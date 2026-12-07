@@ -21,6 +21,7 @@ type Request struct {
 	WorkRoot      string
 	Loader        object.Registry
 	Files         *FileStore
+	Artifacts     object.ArtifactStore
 	Compiler      compiler.FileService
 	Runner        sandbox.Runner
 	GroupRunner   sandbox.GroupRunner

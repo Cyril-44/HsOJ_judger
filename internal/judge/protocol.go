@@ -18,6 +18,7 @@ import (
 )
 
 const SchemaVersion = 3
+const ResultSchemaVersion = 4
 
 const (
 	MessageTypeJob        = "judge.job"
@@ -108,13 +109,16 @@ var (
 	headerNameSafe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(h|hpp|hh)$`)
 	endpointPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}$`)
 	uuidPattern     = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	sha256Pattern   = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 const (
-	MaxTests        = 10000
-	MaxObjectBytes  = int64(512 << 20)
-	MaxDependencies = 64
-	MaxParticipants = 64
+	MaxTests       = 10000
+	MaxObjectBytes = int64(512 << 20)
+	// Compiler sandbox output is limited to 64 MiB; compile artifacts cannot exceed it.
+	MaxCompileOutputBytes = int64(64 << 20)
+	MaxDependencies       = 64
+	MaxParticipants       = 64
 	// Only duration representability bounds time settings; Wall defaults to 2*CPU.
 	MaxWallMs       = int64((1<<63 - 1) / time.Millisecond)
 	MaxCPUMs        = MaxWallMs / 2
@@ -306,32 +310,36 @@ type Job struct {
 }
 
 type CaseResult struct {
-	JobID          string  `json:"job_id"`
-	RunID          string  `json:"run_id"`
-	CaseID         string  `json:"case_id"`
-	CaseNo         int     `json:"case_no"`
-	Verdict        Verdict `json:"verdict"`
-	Score          int     `json:"score"`
-	StageATimeMS   *int64  `json:"stage_a_time_ms,omitempty"`
-	StageBTimeMS   *int64  `json:"stage_b_time_ms,omitempty"`
-	TimeMS         int64   `json:"time_ms"`
-	WallTimeMS     int64   `json:"wall_time_ms,omitempty"`
-	MemoryKB       int64   `json:"peak_memory_kb,omitempty"`
-	OutputBytes    int64   `json:"output_bytes,omitempty"`
-	ExitCode       int     `json:"exit_code,omitempty"`
-	Stderr         string  `json:"stderr,omitempty"`
-	CheckerMessage string  `json:"checker_message,omitempty"`
-	Message        string  `json:"message,omitempty"`
-	// Output carries contestant output, or the final phase file for communication.
-	// Feed is the interactor-to-contestant stream (interactive only). StageAOutput
-	// is the complete file passed to phase B. These have no transport-size cap;
-	// process output limits still apply during execution.
-	Output                string `json:"output,omitempty"`
-	Feed                  string `json:"feed,omitempty"`
-	StageAOutput          string `json:"stage_a_output,omitempty"`
-	OutputTruncated       bool   `json:"output_truncated,omitempty"`
-	FeedTruncated         bool   `json:"feed_truncated,omitempty"`
-	StageAOutputTruncated bool   `json:"stage_a_output_truncated,omitempty"`
+	JobID                 string       `json:"job_id"`
+	RunID                 string       `json:"run_id"`
+	CaseID                string       `json:"case_id"`
+	CaseNo                int          `json:"case_no"`
+	Verdict               Verdict      `json:"verdict"`
+	Score                 int          `json:"score"`
+	StageATimeMS          *int64       `json:"stage_a_time_ms,omitempty"`
+	StageBTimeMS          *int64       `json:"stage_b_time_ms,omitempty"`
+	TimeMS                int64        `json:"time_ms"`
+	WallTimeMS            int64        `json:"wall_time_ms,omitempty"`
+	MemoryKB              int64        `json:"peak_memory_kb,omitempty"`
+	OutputBytes           int64        `json:"output_bytes,omitempty"`
+	ExitCode              int          `json:"exit_code,omitempty"`
+	CheckerMessage        string       `json:"checker_message,omitempty"`
+	Message               string       `json:"message,omitempty"`
+	OutputFile            *ArtifactRef `json:"output_file,omitempty"`
+	FeedFile              *ArtifactRef `json:"feed_file,omitempty"`
+	StageAOutputFile      *ArtifactRef `json:"stage_a_output_file,omitempty"`
+	StderrFile            *ArtifactRef `json:"stderr_file,omitempty"`
+	CheckerOutputFile     *ArtifactRef `json:"checker_output_file,omitempty"`
+	OutputTruncated       bool         `json:"output_truncated,omitempty"`
+	FeedTruncated         bool         `json:"feed_truncated,omitempty"`
+	StageAOutputTruncated bool         `json:"stage_a_output_truncated,omitempty"`
+}
+
+// ArtifactRef identifies an opaque, worker-uploaded result artifact.
+type ArtifactRef struct {
+	ID     string `json:"id"`
+	Bytes  int64  `json:"bytes"`
+	SHA256 string `json:"sha256"`
 }
 
 type JobResult struct {
@@ -346,7 +354,7 @@ type JobResult struct {
 	CaseResults  []CaseResult `json:"case_results"`
 	TotalTimeMS  int64        `json:"total_time_ms"`
 	PeakMemoryKB int64        `json:"peak_memory_kb"`
-	CompileError string       `json:"compile_error,omitempty"`
+	CompileFile  *ArtifactRef `json:"compile_file,omitempty"`
 	Message      string       `json:"message,omitempty"`
 	StartedAt    time.Time    `json:"started_at"`
 	FinishedAt   time.Time    `json:"finished_at"`
@@ -879,8 +887,13 @@ func (r *JobResult) Validate() error {
 		if c.ExitCode < -1 || c.ExitCode > 255 {
 			return fmt.Errorf("case_results[%d] has invalid exit code", i)
 		}
-		if len(c.Stderr) > 4096 || len(c.CheckerMessage) > 4096 || len(c.Message) > 4096 {
+		if len(c.CheckerMessage) > 4096 || len(c.Message) > 4096 {
 			return fmt.Errorf("case_results[%d] message exceeds the result limit", i)
+		}
+		for _, ref := range []*ArtifactRef{c.OutputFile, c.FeedFile, c.StageAOutputFile, c.StderrFile, c.CheckerOutputFile} {
+			if err := validateArtifactRef(ref); err != nil {
+				return fmt.Errorf("case_results[%d] artifact: %w", i, err)
+			}
 		}
 		newTotal, overflow := addInt64(total, c.TimeMS)
 		if overflow {
@@ -908,14 +921,31 @@ func (r *JobResult) Validate() error {
 	default:
 		return fmt.Errorf("invalid verdict %q", r.Verdict)
 	}
-	if len(r.CompileError) > 16<<10 || len(r.Message) > 4096 || len(r.SandboxName) > 64 {
+	if len(r.Message) > 4096 || len(r.SandboxName) > 64 {
 		return errors.New("result message exceeds the result limit")
+	}
+	if err := validateArtifactRef(r.CompileFile, MaxCompileOutputBytes); err != nil {
+		return fmt.Errorf("compile artifact: %w", err)
 	}
 	if r.StartedAt.IsZero() || r.FinishedAt.IsZero() {
 		return errors.New("result timestamps are required")
 	}
 	if r.FinishedAt.Before(r.StartedAt) {
 		return errors.New("finished_at precedes started_at")
+	}
+	return nil
+}
+
+func validateArtifactRef(ref *ArtifactRef, maxBytes ...int64) error {
+	if ref == nil {
+		return nil
+	}
+	maxSize := MaxObjectBytes
+	if len(maxBytes) != 0 {
+		maxSize = maxBytes[0]
+	}
+	if !uuidPattern.MatchString(ref.ID) || ref.Bytes < 0 || ref.Bytes > maxSize || !sha256Pattern.MatchString(ref.SHA256) {
+		return errors.New("invalid artifact reference")
 	}
 	return nil
 }

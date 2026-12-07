@@ -133,6 +133,11 @@ func main() {
 		logger.Error("object storage configuration failed", "error", err)
 		os.Exit(2)
 	}
+	artifactStore, err := configureArtifactStore()
+	if err != nil {
+		logger.Error("artifact storage configuration failed", "error", err)
+		os.Exit(2)
+	}
 	testlibDir, testlibSHA, err := prepareTestlib()
 	if err != nil {
 		logger.Error("testlib configuration failed", "error", err)
@@ -140,8 +145,9 @@ func main() {
 	}
 	service := runtime.JudgeService{
 		Executors: executorRegistry(), Compiler: compilerService,
-		Objects: object.NewRegistry(minioLoader),
-		Runner:  runner, GroupRunner: groupRunner, Allocator: scheduler.NewCPUAllocator(cpus),
+		Objects:   object.NewRegistry(minioLoader),
+		Artifacts: artifactStore,
+		Runner:    runner, GroupRunner: groupRunner, Allocator: scheduler.NewCPUAllocator(cpus),
 		WorkRoot: workRoot, MaxConcurrent: maxConcurrent,
 		TestlibDir: testlibDir, TestlibSHA: testlibSHA,
 		MaxFileBytes:   int64(envInt("JUDGE_MAX_FILE_BYTES", 1<<30)),
@@ -170,6 +176,26 @@ func main() {
 		logger.Error("judge worker stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+func configureArtifactStore() (*object.MinioArtifactStore, error) {
+	accessKey := strings.TrimSpace(os.Getenv("JUDGE_S3_ACCESS_KEY"))
+	secretKey := strings.TrimSpace(os.Getenv("JUDGE_S3_SECRET_KEY"))
+	endpoint := strings.TrimSpace(os.Getenv("JUDGE_S3_ENDPOINT"))
+	if accessKey == "" || secretKey == "" || endpoint == "" {
+		return nil, errors.New("JUDGE_S3_ACCESS_KEY, JUDGE_S3_SECRET_KEY and JUDGE_S3_ENDPOINT are required")
+	}
+	secure, err := strconv.ParseBool(envOr("JUDGE_S3_USE_SSL", "true"))
+	if err != nil {
+		return nil, errors.New("JUDGE_S3_USE_SSL must be a boolean")
+	}
+	bucket := strings.TrimSpace(envOr("JUDGE_ARTIFACT_BUCKET", "hsoj-judge-artifacts"))
+	if bucket == strings.TrimSpace(os.Getenv("JUDGE_S3_BUCKET")) {
+		return nil, errors.New("JUDGE_ARTIFACT_BUCKET must be separate from JUDGE_S3_BUCKET")
+	}
+	return &object.MinioArtifactStore{AccessKey: accessKey, SecretKey: secretKey,
+		Region: envOr("JUDGE_S3_REGION", ""), Endpoint: endpoint, Bucket: bucket, UseSSL: secure,
+		PutTimeout: envDuration("JUDGE_ARTIFACT_PUT_TIMEOUT", 90*time.Second)}, nil
 }
 
 // loadEnv preserves existing environment variables and allows deployments

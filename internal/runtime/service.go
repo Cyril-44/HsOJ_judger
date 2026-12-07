@@ -20,6 +20,7 @@ type JudgeService struct {
 	Executors      *executor.Registry
 	Compiler       compiler.FileService
 	Objects        object.Registry
+	Artifacts      object.ArtifactStore
 	Runner         sandbox.Runner
 	GroupRunner    sandbox.GroupRunner
 	Allocator      *scheduler.CPUAllocator
@@ -125,11 +126,40 @@ func (s JudgeService) Judge(ctx context.Context, job judge.Job) (result judge.Jo
 		compilerService.Runner = scheduledCompiler{runner: compilerService.Runner, pool: s.Pool, allocator: s.Allocator}
 	}
 	execResult := item.Execute(ctx, executor.Request{
-		Context: ctx, Job: job, WorkRoot: jobRoot, Loader: s.Objects, Files: store, Compiler: compilerService,
+		Context: ctx, Job: job, WorkRoot: jobRoot, Loader: s.Objects, Files: store, Compiler: compilerService, Artifacts: s.Artifacts,
 		Runner: s.Runner, GroupRunner: s.GroupRunner, Allocator: s.Allocator,
 		Pool: s.Pool, MaxConcurrent: maxConcurrent, TestlibDir: s.TestlibDir, TestlibSHA: s.TestlibSHA,
 		Progress: s.Progress,
 	})
+	compileDiagnostic := execResult.Message
+	if compileDiagnostic == "" && len(execResult.CaseResults) > 0 {
+		compileDiagnostic = execResult.CaseResults[0].Message
+	}
+	if execResult.Verdict == judge.VerdictCompileError && execResult.CompileFile == nil && s.Artifacts != nil && compileDiagnostic != "" {
+		// Compiler diagnostics are already bounded by the executor before they
+		// reach JobResult. Stage that small message privately so the same artifact
+		// contract can carry it without putting diagnostic text in the stream.
+		compilePath := filepath.Join(jobRoot, "compile-output")
+		if err := os.WriteFile(compilePath, []byte(compileDiagnostic), 0600); err != nil {
+			execResult.Verdict = judge.VerdictSystemError
+			execResult.Score = 0
+			execResult.Message = "store artifact failed"
+		} else if ref, err := s.Artifacts.Store(ctx, job, "", "compileOutput", compilePath); err != nil {
+			execResult.Verdict = judge.VerdictSystemError
+			execResult.Score = 0
+			execResult.Message = "store artifact failed"
+		} else {
+			execResult.CompileFile = ref
+			if execResult.Message == compileDiagnostic {
+				execResult.Message = ""
+			}
+			for i := range execResult.CaseResults {
+				if execResult.CaseResults[i].Message == compileDiagnostic {
+					execResult.CaseResults[i].Message = ""
+				}
+			}
+		}
+	}
 	if execResult.StartedAt.IsZero() {
 		execResult.StartedAt = start
 	}

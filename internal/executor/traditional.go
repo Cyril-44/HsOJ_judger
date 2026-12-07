@@ -41,7 +41,7 @@ func (TraditionalExecutor) Execute(ctx context.Context, request Request) judge.J
 	}
 	build, outcome := compileAssembled(ctx, request, job.Language, definition, unit, "objects")
 	if build == nil {
-		return compileTerminal(job, outcome, start)
+		return compileTerminal(ctx, request, outcome, start)
 	}
 	defer build.Cleanup()
 	request.report(judge.ProgressCompiled, -1, nil)
@@ -100,8 +100,10 @@ func prepareChecker(ctx context.Context, request Request) (*checkerPlan, error) 
 	}
 	build, outcome := compileTestlibProgram(ctx, request, request.Files, entry, request.WorkRoot, "checker")
 	if build == nil {
+		defer outcome.Cleanup()
 		if outcome.Failure == compiler.FailureCompileError {
-			return nil, fmt.Errorf("checker compilation failed: %s", outcome.Message)
+			message, _ := wireText(outcome.Message, 512)
+			return nil, fmt.Errorf("checker compilation failed: %s", message)
 		}
 		return nil, errors.New("checker preparation failed")
 	}
@@ -160,7 +162,7 @@ func compileFromPath(ctx context.Context, request Request, language string, defi
 	return result.Build, result
 }
 
-func runTraditionalCase(ctx context.Context, request Request, index int, build *compiler.FileBuild, plan *checkerPlan) judge.CaseResult {
+func runTraditionalCase(ctx context.Context, request Request, index int, build *compiler.FileBuild, plan *checkerPlan) (returned judge.CaseResult) {
 	job := request.Job
 	test := job.Tests[index]
 	base := caseResult(job, index, test, judge.VerdictRuntimeError, 0)
@@ -176,13 +178,21 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 		return base
 	}
 	defer os.RemoveAll(privateDir)
+	actual := filepath.Join(privateDir, "actual")
+	runDir := filepath.Join(caseDir, "run")
+	stderrPath := filepath.Join(runDir, "stderr")
+	defer func() {
+		artifactCtx, cancel := artifactContext(ctx)
+		defer cancel()
+		storeCaseArtifact(artifactCtx, request, &returned, "output", actual)
+		storeCaseArtifact(artifactCtx, request, &returned, "stderr", stderrPath)
+		storeCheckerMessage(artifactCtx, request, &returned, caseDir)
+	}()
 
 	input := filepath.Join(privateDir, "input")
 	answer := filepath.Join(privateDir, "answer")
 	// The contestant output lives beside input/answer so a single read-only
 	// mount exposes all three files to a testlib checker.
-	actual := filepath.Join(privateDir, "actual")
-	runDir := filepath.Join(caseDir, "run")
 	if err := os.MkdirAll(runDir, 0755); err != nil {
 		base.Verdict, base.Message = judge.VerdictSystemError, "create run workspace failed"
 		return base
@@ -221,7 +231,7 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	command := sandbox.Command{
 		Program: program, Args: args, Dir: runDir,
 		Limits: runtimeLimits, Env: env,
-		StdinPath: input, StdoutPath: actual, StderrPath: filepath.Join(runDir, "stderr"),
+		StdinPath: input, StdoutPath: actual, StderrPath: stderrPath,
 		CPU: lease.CPU, HasCPU: true,
 		Mounts: []sandbox.Mount{{Host: filepath.Join(caseDir, "program"), Container: filepath.Join(caseDir, "program"), ReadOnly: true}},
 	}
@@ -231,7 +241,6 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 		command.StdinPath = ""
 		command.StdoutPath = ""
 	}
-	stderrPath := filepath.Join(runDir, "stderr")
 	result := request.Runner.Run(ctx, command)
 	fileIOMissing := false
 	if fileIO != nil {
@@ -248,8 +257,6 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	base.MemoryKB = result.MaxMemoryKB
 	base.OutputBytes = fileSize(actual)
 	base.ExitCode = normalizeExitCode(result.ExitCode)
-	base.Stderr = boundedFileMessage(stderrPath, 4096)
-	base.Output = artifactText(actual)
 	finish := func() judge.CaseResult { return base }
 	verdict, message := classifyExecution(result, stderrPath)
 	base.Verdict, base.Message = verdict, message
@@ -409,7 +416,9 @@ func classifyExecution(result sandbox.Result, stderrPath string) (judge.Verdict,
 	}
 }
 
-func compileTerminal(job judge.Job, outcome compiler.FileResult, start time.Time) judge.JobResult {
+func compileTerminal(ctx context.Context, request Request, outcome compiler.FileResult, start time.Time) judge.JobResult {
+	job := request.Job
+	defer outcome.Cleanup()
 	verdict := judge.VerdictCompileError
 	if outcome.Failure != compiler.FailureCompileError && outcome.Failure != compiler.FailureTimeLimit &&
 		outcome.Failure != compiler.FailureOutputLimit && outcome.Failure != compiler.FailureMemoryLimit {
@@ -421,10 +430,34 @@ func compileTerminal(job judge.Job, outcome compiler.FileResult, start time.Time
 		cases[0].Message, _ = wireText(message, 4096)
 	}
 	result := terminalResult(job, verdict, cases, start, time.Now())
-	if verdict == judge.VerdictCompileError {
-		result.CompileError = message
+	if verdict == judge.VerdictCompileError && request.Artifacts != nil && outcome.DiagnosticPath != "" {
+		ref, err := uploadCompileArtifact(ctx, request, outcome.DiagnosticPath)
+		if err != nil {
+			return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, "store artifact failed"), start, time.Now())
+		}
+		result.CompileFile = ref
+		result.Message = ""
+		for i := range result.CaseResults {
+			result.CaseResults[i].Message = ""
+		}
 	}
 	return result
+}
+
+func uploadCompileArtifact(ctx context.Context, request Request, path string) (*judge.ArtifactRef, error) {
+	if request.Artifacts == nil || path == "" {
+		return nil, nil
+	}
+	artifactCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ref, err := request.Artifacts.Store(artifactCtx, request.Job, "", "compileOutput", path)
+	if err != nil {
+		return nil, err
+	}
+	if ref == nil {
+		return nil, errors.New("artifact store returned no reference")
+	}
+	return ref, nil
 }
 
 func markRemainingAfterFatal(job judge.Job, results []judge.CaseResult, failed int) {

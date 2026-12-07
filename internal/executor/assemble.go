@@ -257,16 +257,18 @@ func linkSingleSourceProgram(ctx context.Context, request Request, store *FileSt
 		return fmt.Errorf("harness compiler unavailable")
 	}
 	if result.TimedOut {
-		return &linkCompileError{outcome: compiler.FileResult{Failure: compiler.FailureTimeLimit, Message: "compilation time limit exceeded"}}
+		return &linkCompileError{workspace: runDir, outcome: compiler.FileResult{Failure: compiler.FailureTimeLimit, Message: "compilation time limit exceeded"}}
 	}
 	if result.MemoryLimit {
-		return &linkCompileError{outcome: compiler.FileResult{Failure: compiler.FailureMemoryLimit, Message: "compilation memory limit exceeded"}}
+		return &linkCompileError{workspace: runDir, outcome: compiler.FileResult{Failure: compiler.FailureMemoryLimit, Message: "compilation memory limit exceeded"}}
 	}
 	if result.OutputLimit {
-		return &linkCompileError{outcome: compiler.FileResult{Failure: compiler.FailureOutputLimit, Message: "compiler output limit exceeded"}}
+		return &linkCompileError{workspace: runDir, outcome: compiler.FileResult{Failure: compiler.FailureOutputLimit, Message: "compiler output limit exceeded"}}
 	}
 	if result.ExitCode != 0 {
-		return &linkCompileError{outcome: compiler.FileResult{Failure: compiler.FailureCompileError, Message: sanitizeMessage(boundedFileMessage(filepath.Join(runDir, "compiler.stderr"), judge.MaxCheckerBytes))}}
+		stderrPath := filepath.Join(runDir, "compiler.stderr")
+		return &linkCompileError{workspace: runDir, outcome: compiler.FileResult{Failure: compiler.FailureCompileError,
+			Message: sanitizeMessage(boundedFileMessage(stderrPath, judge.MaxCheckerBytes)), DiagnosticPath: stderrPath}}
 	}
 	if result.Err != nil {
 		return fmt.Errorf("harness compiler unavailable")

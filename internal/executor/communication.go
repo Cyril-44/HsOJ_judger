@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -38,8 +39,9 @@ func (CommunicationExecutor) Execute(ctx context.Context, request Request) judge
 	interactorBuild, interactorOutcome := compileTestlibProgram(ctx, request, request.Files, interactorEntry, request.WorkRoot, "interactor")
 	if interactorBuild == nil {
 		if interactorOutcome.Failure == compiler.FailureCompileError {
-			return interactorCompileTerminal(job, interactorOutcome.Message, start)
+			return interactorCompileTerminal(ctx, request, interactorOutcome, start)
 		}
+		_ = interactorOutcome.Cleanup()
 		return trustedCompileTerminal(job, start)
 	}
 	defer interactorBuild.Cleanup()
@@ -55,7 +57,9 @@ func (CommunicationExecutor) Execute(ctx context.Context, request Request) judge
 		binary, err := buildSingleSourceProgram(ctx, request, definition)
 		if err != nil {
 			if failure, ok := err.(*linkCompileError); ok {
-				return compileTerminal(job, failure.outcome, start)
+				result := compileTerminal(ctx, request, failure.outcome, start)
+				_ = os.RemoveAll(failure.workspace)
+				return result
 			}
 			return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, "harness preparation failed"), start, time.Now())
 		}
@@ -73,7 +77,7 @@ func (CommunicationExecutor) Execute(ctx context.Context, request Request) judge
 			}
 			build, outcome := compileAssembled(ctx, request, job.Language, definition, unit, "communication-"+role)
 			if build == nil {
-				return compileTerminal(job, outcome, start)
+				return compileTerminal(ctx, request, outcome, start)
 			}
 			defer build.Cleanup()
 			stages[role] = func(dir string) (string, []string, error) { return stageProgramIn(build, dir) }
@@ -112,13 +116,18 @@ func buildSingleSourceProgram(ctx context.Context, request Request, definition c
 	}
 	binary := filepath.Join(dir, "program")
 	if err := linkSingleSourceProgram(ctx, request, request.Files, job, unit, harness, binary); err != nil {
-		os.RemoveAll(dir)
+		if _, ok := err.(*linkCompileError); !ok {
+			os.RemoveAll(dir)
+		}
 		return "", err
 	}
 	return binary, nil
 }
 
-type linkCompileError struct{ outcome compiler.FileResult }
+type linkCompileError struct {
+	outcome   compiler.FileResult
+	workspace string
+}
 
 func (e *linkCompileError) Error() string { return e.outcome.Message }
 
@@ -137,7 +146,7 @@ func linkedProgramFactory(binary string) programFactory {
 
 // A uses the interactor's stdin/stdout. argv[4] and argv[5] are B's
 // stdout-reader and stdin-writer FIFO paths. The same interactor stays alive.
-func runCommunicationCase(ctx context.Context, request Request, index int, stages map[string]programFactory, interactorPath string) judge.CaseResult {
+func runCommunicationCase(ctx context.Context, request Request, index int, stages map[string]programFactory, interactorPath string) (returned judge.CaseResult) {
 	job, test := request.Job, request.Job.Tests[index]
 	base := caseResult(job, index, test, judge.VerdictSystemError, 0)
 	dir, err := os.MkdirTemp(request.WorkRoot, "communication-case-")
@@ -146,6 +155,39 @@ func runCommunicationCase(ctx context.Context, request Request, index int, stage
 		return base
 	}
 	defer os.RemoveAll(dir)
+	var captureA, captureB *streamCapture
+	recordBOutput := false
+	stderrArtifact := filepath.Join(dir, "stderr-artifact")
+	stderrPaths := []string{filepath.Join(dir, judge.RoleMain+".stderr"), filepath.Join(dir, judge.RolePartner+".stderr")}
+	checkerStderrPath := filepath.Join(dir, "interactor.stderr")
+	defer func() {
+		artifactCtx, cancel := artifactContext(ctx)
+		defer cancel()
+		if captureA != nil {
+			_ = captureA.Close()
+			if captureA.err != nil {
+				returned.Verdict, returned.Score, returned.Message = judge.VerdictSystemError, 0, "store artifact failed"
+			}
+			storeCaseArtifact(artifactCtx, request, &returned, "stageAOutput", captureA.path)
+			captureA.cleanup()
+		}
+		if captureB != nil {
+			_ = captureB.Close()
+			if captureB.err != nil {
+				returned.Verdict, returned.Score, returned.Message = judge.VerdictSystemError, 0, "store artifact failed"
+			}
+			if recordBOutput {
+				storeCaseArtifact(artifactCtx, request, &returned, "output", captureB.path)
+			}
+			captureB.cleanup()
+		}
+		if err := mergeFiles(stderrArtifact, stderrPaths); err != nil {
+			returned.Verdict, returned.Score, returned.Message = judge.VerdictSystemError, 0, "store artifact failed"
+		} else {
+			storeCaseArtifact(artifactCtx, request, &returned, "stderr", stderrArtifact)
+		}
+		storeCaseArtifact(artifactCtx, request, &returned, "checkerOutput", checkerStderrPath)
+	}()
 	input, answer := filepath.Join(dir, "input"), filepath.Join(dir, "answer")
 	if err := stageCaseFile(ctx, request, test.Input, judge.FileInput, input, "input"); err != nil {
 		return fetchCaseFailure(base, err)
@@ -189,7 +231,16 @@ func runCommunicationCase(ctx context.Context, request Request, index int, stage
 		return base
 	}
 	defer closeA()
-	captureA, captureB := newStreamCapture(aToJudge.writer, true), newStreamCapture(bOutput, true)
+	captureA, err = newStreamCaptureAt(aToJudge.writer, true, filepath.Join(dir, "stage-a.stream"))
+	if err != nil {
+		base.Message = "create transcript file failed"
+		return base
+	}
+	captureB, err = newStreamCaptureAt(bOutput, true, filepath.Join(dir, "output.stream"))
+	if err != nil {
+		base.Message = "create transcript file failed"
+		return base
+	}
 	args = append(args, filepath.Join(pipesDir, "b.stdout"), filepath.Join(pipesDir, "b.stdin"))
 	lease, err := leaseCPU(ctx, request)
 	if err != nil {
@@ -213,7 +264,7 @@ func runCommunicationCase(ctx context.Context, request Request, index int, stage
 		arguments, env, limits := contestantRuntime(job.Language, effective, arguments)
 		spec := sandbox.ProcessSpec{Name: role, Stdin: judgeToA.reader, Stdout: captureA.writer(), Command: sandbox.Command{
 			Program: executable, Args: arguments, Dir: userDir, Limits: limits, Env: env,
-			StderrPath: filepath.Join(dir, role+".stderr"), Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
+			StderrPath: stderrPaths[iRole(role)], Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
 			Mounts: []sandbox.Mount{{Host: userDir, Container: userDir, ReadOnly: true}},
 		}}
 		if role == judge.RolePartner {
@@ -225,7 +276,7 @@ func runCommunicationCase(ctx context.Context, request Request, index int, stage
 	specs = append(specs, sandbox.ProcessSpec{Name: "interactor", Stdin: aToJudge.reader, Stdout: judgeToA.writer,
 		OnExit: func() { closeAnchors.Do(func() { bInputAnchor.Close(); bOutputAnchor.Close() }) },
 		Command: sandbox.Command{Program: program, Args: args, Dir: interactorDir, Limits: interactorLimits(job, test),
-			StderrPath: filepath.Join(dir, "interactor.stderr"), Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
+			StderrPath: checkerStderrPath, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
 			Mounts: []sandbox.Mount{{Host: pipesDir, Container: pipesDir, ReadOnly: true}, {Host: interactorDir, Container: interactorDir, ReadOnly: true}},
 		},
 	})
@@ -233,15 +284,21 @@ func runCommunicationCase(ctx context.Context, request Request, index int, stage
 	// covers both phases; waiting for A never consumes B's execution budget.
 	specs[2].Command.Limits.Wall = maxDuration(specs[2].Command.Limits.Wall, 2*effective.Wall())
 	results := request.GroupRunner.RunGroup(ctx, specs)
+	recordBOutput = true
+	for _, process := range results {
+		if process.Name == judge.RolePartner && process.Result.SandboxError && process.Result.Err != nil && process.Result.Err.Error() == "previous participant failed" {
+			recordBOutput = false
+			break
+		}
+	}
 	a, b, controller := processResult(results, judge.RoleMain), processResult(results, judge.RolePartner), processResult(results, "interactor")
 	aTime, bTime := a.CPUTime.Milliseconds(), b.CPUTime.Milliseconds()
 	base.StageATimeMS, base.StageBTimeMS = &aTime, &bTime
 	base.TimeMS, base.WallTimeMS = aTime+bTime, a.Elapsed.Milliseconds()+b.Elapsed.Milliseconds()
 	base.MemoryKB = maxI64(a.MaxMemoryKB, b.MaxMemoryKB)
-	base.StageAOutput, base.StageAOutputTruncated = captureA.text()
-	base.Output, base.OutputTruncated = captureB.text()
+	base.StageAOutputTruncated = false
+	base.OutputTruncated = false
 	base.OutputBytes = captureA.bytes + captureB.bytes
-	base.Stderr = boundedStageText(stageStderr("A", boundedFileMessage(specs[0].Command.StderrPath, 4096)) + stageStderr("B", boundedFileMessage(specs[1].Command.StderrPath, 4096)))
 	if base.TimeMS > effective.CPU().Milliseconds() {
 		base.Verdict, base.Message = judge.VerdictTimeLimit, "combined A/B time limit exceeded"
 		return base
@@ -315,6 +372,37 @@ func boundedStageText(text string) string {
 		return trimPartialRune(text[:4000]) + "\n[truncated]"
 	}
 	return text
+}
+
+func iRole(role string) int {
+	if role == judge.RolePartner {
+		return 1
+	}
+	return 0
+}
+
+func mergeFiles(destination string, paths []string) error {
+	out, err := os.OpenFile(destination, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		in, openErr := os.Open(path)
+		if openErr != nil {
+			continue
+		}
+		_, copyErr := io.Copy(out, in)
+		closeErr := in.Close()
+		if copyErr != nil {
+			_ = out.Close()
+			return copyErr
+		}
+		if closeErr != nil {
+			_ = out.Close()
+			return closeErr
+		}
+	}
+	return out.Close()
 }
 func stageStderr(stage, text string) string {
 	if text == "" {

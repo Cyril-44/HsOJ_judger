@@ -33,7 +33,7 @@ func (InteractiveExecutor) Execute(ctx context.Context, request Request) judge.J
 	}
 	userBuild, outcome := compileAssembled(ctx, request, job.Language, definition, unit, "interactive-user")
 	if userBuild == nil {
-		return compileTerminal(job, outcome, start)
+		return compileTerminal(ctx, request, outcome, start)
 	}
 	defer userBuild.Cleanup()
 	request.report(judge.ProgressCompiled, -1, nil)
@@ -45,8 +45,9 @@ func (InteractiveExecutor) Execute(ctx context.Context, request Request) judge.J
 	interactorBuild, interactorOutcome := compileTestlibProgram(ctx, request, request.Files, interactorEntry, request.WorkRoot, "interactor")
 	if interactorBuild == nil {
 		if interactorOutcome.Failure == compiler.FailureCompileError {
-			return interactorCompileTerminal(job, interactorOutcome.Message, start)
+			return interactorCompileTerminal(ctx, request, interactorOutcome, start)
 		}
+		_ = interactorOutcome.Cleanup()
 		return trustedCompileTerminal(job, start)
 	}
 	defer interactorBuild.Cleanup()
@@ -77,10 +78,23 @@ func trustedCompileTerminal(job judge.Job, start time.Time) judge.JobResult {
 		allCases(job, judge.VerdictSystemError, "interactor preparation failed"), start, time.Now())
 }
 
-func interactorCompileTerminal(job judge.Job, message string, start time.Time) judge.JobResult {
-	message, _ = wireText(message, 512)
-	return terminalResult(job, judge.VerdictSystemError,
-		allCases(job, judge.VerdictSystemError, "interactor compilation failed: "+message), start, time.Now())
+func interactorCompileTerminal(ctx context.Context, request Request, outcome compiler.FileResult, start time.Time) judge.JobResult {
+	defer outcome.Cleanup()
+	message, _ := wireText(outcome.Message, 512)
+	result := terminalResult(request.Job, judge.VerdictSystemError,
+		allCases(request.Job, judge.VerdictSystemError, "interactor compilation failed: "+message), start, time.Now())
+	if request.Artifacts != nil && outcome.DiagnosticPath != "" {
+		ref, err := uploadCompileArtifact(ctx, request, outcome.DiagnosticPath)
+		if err != nil {
+			return terminalResult(request.Job, judge.VerdictSystemError, allCases(request.Job, judge.VerdictSystemError, "store artifact failed"), start, time.Now())
+		}
+		result.CompileFile = ref
+		result.Message = "interactor compilation failed"
+		for i := range result.CaseResults {
+			result.CaseResults[i].Message = "interactor compilation failed"
+		}
+	}
+	return result
 }
 
 func languageDefinition(request Request, language string) (compiler.Language, bool) {
@@ -95,7 +109,7 @@ func languageDefinition(request Request, language string) (compiler.Language, bo
 // runInteractiveCase runs the testlib interactor against the user program:
 // argv = [input, interactor-output, answer]; the interactor's stdout feeds the user's stdin and
 // the user's stdout feeds the interactor's stdin.
-func runInteractiveCase(ctx context.Context, request Request, index int, stage programFactory, interactorPath string, plans ...*checkerPlan) judge.CaseResult {
+func runInteractiveCase(ctx context.Context, request Request, index int, stage programFactory, interactorPath string, plans ...*checkerPlan) (returned judge.CaseResult) {
 	job := request.Job
 	test := job.Tests[index]
 	base := caseResult(job, index, test, judge.VerdictSystemError, 0)
@@ -105,6 +119,31 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 		return base
 	}
 	defer os.RemoveAll(caseDir)
+	var outputCapture, feedCapture *streamCapture
+	userStderr := filepath.Join(caseDir, "user.stderr")
+	interactorStderr := filepath.Join(caseDir, "interactor.stderr")
+	defer func() {
+		artifactCtx, cancel := artifactContext(ctx)
+		defer cancel()
+		if outputCapture != nil {
+			_ = outputCapture.Close()
+			if outputCapture.err != nil {
+				returned.Verdict, returned.Score, returned.Message = judge.VerdictSystemError, 0, "store artifact failed"
+			}
+			storeCaseArtifact(artifactCtx, request, &returned, "output", outputCapture.path)
+			outputCapture.cleanup()
+		}
+		if feedCapture != nil {
+			_ = feedCapture.Close()
+			if feedCapture.err != nil {
+				returned.Verdict, returned.Score, returned.Message = judge.VerdictSystemError, 0, "store artifact failed"
+			}
+			storeCaseArtifact(artifactCtx, request, &returned, "feed", feedCapture.path)
+			feedCapture.cleanup()
+		}
+		storeCaseArtifact(artifactCtx, request, &returned, "stderr", userStderr)
+		storeCaseArtifact(artifactCtx, request, &returned, "checkerOutput", interactorStderr)
+	}()
 
 	input := filepath.Join(caseDir, "input")
 	answer := filepath.Join(caseDir, "answer")
@@ -141,8 +180,6 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 		return base
 	}
 
-	userStderr := filepath.Join(caseDir, "user.stderr")
-	interactorStderr := filepath.Join(caseDir, "interactor.stderr")
 	userToJudge, judgeToUser, closePipes, err := makePipePair()
 	if err != nil {
 		base.Message = "create interactive pipes failed"
@@ -150,8 +187,16 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 	}
 	defer closePipes()
 
-	outputCapture := newStreamCapture(userToJudge.writer, recordsInteraction(test))
-	feedCapture := newStreamCapture(judgeToUser.writer, recordsInteraction(test))
+	outputCapture, err = newStreamCaptureAt(userToJudge.writer, recordsInteraction(test), filepath.Join(caseDir, "output.stream"))
+	if err != nil {
+		base.Message = "create transcript file failed"
+		return base
+	}
+	feedCapture, err = newStreamCaptureAt(judgeToUser.writer, recordsInteraction(test), filepath.Join(caseDir, "feed.stream"))
+	if err != nil {
+		base.Message = "create transcript file failed"
+		return base
+	}
 
 	lease, err := leaseCPU(ctx, request)
 	if err != nil {
@@ -195,9 +240,8 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 	base.WallTimeMS = maxDuration(userResult.Elapsed, judgeResult.Elapsed).Milliseconds()
 	base.OutputBytes = outputCapture.bytes
 	base.ExitCode = normalizeExitCode(userResult.ExitCode)
-	base.Stderr = boundedFileMessage(userStderr, 4096)
-	base.Output, base.OutputTruncated = outputCapture.text()
-	base.Feed, base.FeedTruncated = feedCapture.text()
+	base.OutputTruncated = false
+	base.FeedTruncated = false
 	finish := func() judge.CaseResult {
 		// The interactor writes the complete result to argv[2]. A separate
 		// checker may validate this file after a successful protocol exchange.
