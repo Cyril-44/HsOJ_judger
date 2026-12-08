@@ -107,12 +107,22 @@ func main() {
 	}
 	workRoot := envOr("JUDGE_WORK_ROOT", "/tmp/hs-oj-work")
 	cacheRoot := envOr("JUDGE_COMPILE_CACHE", workRoot+"/compile-cache")
+	objectCacheRoot := envOr("JUDGE_OBJECT_CACHE", workRoot+"/object-cache")
 	if err := preparePrivateRoot(workRoot); err != nil {
 		logger.Error("configure work root failed", "error", err)
 		os.Exit(1)
 	}
 	if err := preparePrivateRoot(cacheRoot); err != nil {
 		logger.Error("configure compile cache failed", "error", err)
+		os.Exit(1)
+	}
+	objectCache, err := object.NewCache(
+		objectCacheRoot,
+		int64(envInt("JUDGE_OBJECT_CACHE_MAX_BYTES", int(object.DefaultCacheMaxBytes))),
+		envInt("JUDGE_OBJECT_CACHE_MAX_ITEMS", object.DefaultCacheMaxItems),
+	)
+	if err != nil {
+		logger.Error("configure object micro-cache failed", "error", err)
 		os.Exit(1)
 	}
 	if err := compiler.PruneCache(cacheRoot,
@@ -145,9 +155,10 @@ func main() {
 	}
 	service := runtime.JudgeService{
 		Executors: executorRegistry(), Compiler: compilerService,
-		Objects:   object.NewRegistry(minioLoader),
-		Artifacts: artifactStore,
-		Runner:    runner, GroupRunner: groupRunner, Allocator: scheduler.NewCPUAllocator(cpus),
+		Objects:     object.NewRegistry(minioLoader),
+		ObjectCache: objectCache,
+		Artifacts:   artifactStore,
+		Runner:      runner, GroupRunner: groupRunner, Allocator: scheduler.NewCPUAllocator(cpus),
 		WorkRoot: workRoot, MaxConcurrent: maxConcurrent,
 		TestlibDir: testlibDir, TestlibSHA: testlibSHA,
 		MaxFileBytes:   int64(envInt("JUDGE_MAX_FILE_BYTES", 1<<30)),

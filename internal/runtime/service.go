@@ -20,6 +20,7 @@ type JudgeService struct {
 	Executors      *executor.Registry
 	Compiler       compiler.FileService
 	Objects        object.Registry
+	ObjectCache    *object.Cache
 	Artifacts      object.ArtifactStore
 	Runner         sandbox.Runner
 	GroupRunner    sandbox.GroupRunner
@@ -118,6 +119,7 @@ func (s JudgeService) Judge(ctx context.Context, job judge.Job) (result judge.Jo
 	}
 	defer os.RemoveAll(jobRoot)
 	store := executor.NewFileStore(job, s.Objects, jobRoot)
+	store.Cache = s.ObjectCache
 	if s.Progress != nil {
 		s.Progress(judge.JobProgress{JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, Phase: judge.ProgressCompiling})
 	}
@@ -126,7 +128,7 @@ func (s JudgeService) Judge(ctx context.Context, job judge.Job) (result judge.Jo
 		compilerService.Runner = scheduledCompiler{runner: compilerService.Runner, pool: s.Pool, allocator: s.Allocator}
 	}
 	execResult := item.Execute(ctx, executor.Request{
-		Context: ctx, Job: job, WorkRoot: jobRoot, Loader: s.Objects, Files: store, Compiler: compilerService, Artifacts: s.Artifacts,
+		Context: ctx, Job: job, WorkRoot: jobRoot, Loader: s.Objects, ObjectCache: s.ObjectCache, Files: store, Compiler: compilerService, Artifacts: s.Artifacts,
 		Runner: s.Runner, GroupRunner: s.GroupRunner, Allocator: s.Allocator,
 		Pool: s.Pool, MaxConcurrent: maxConcurrent, TestlibDir: s.TestlibDir, TestlibSHA: s.TestlibSHA,
 		Progress: s.Progress,

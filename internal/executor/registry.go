@@ -20,6 +20,7 @@ type Request struct {
 	Job           judge.Job
 	WorkRoot      string
 	Loader        object.Registry
+	ObjectCache   *object.Cache
 	Files         *FileStore
 	Artifacts     object.ArtifactStore
 	Compiler      compiler.FileService

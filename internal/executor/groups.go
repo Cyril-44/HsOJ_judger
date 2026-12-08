@@ -62,6 +62,19 @@ func caseOrder(tests []judge.TestCase) []int {
 // runCases flattens every subtask into case tasks. The shared pool also serves
 // other submissions. The per-run cutoff only skips cases that have not started.
 func runCases(ctx context.Context, request Request, runCase func(context.Context, int) judge.CaseResult) []judge.CaseResult {
+	return runPreparedCases[struct{}](ctx, request, nil, func(ctx context.Context, index int, _ struct{}) judge.CaseResult {
+		return runCase(ctx, index)
+	})
+}
+
+// runPreparedCases decouples object/cache preparation from scheduler.Pool slots
+// so cold MinIO transfers never occupy CPU/sandbox execution slots.
+func runPreparedCases[P any](
+	ctx context.Context,
+	request Request,
+	prepare func(context.Context, int) (P, func(), *judge.CaseResult),
+	runCase func(context.Context, int, P) judge.CaseResult,
+) []judge.CaseResult {
 	job := request.Job
 	cutoff := newCaseCutoff(job.Tests)
 	results := make([]judge.CaseResult, len(job.Tests))
@@ -108,12 +121,33 @@ func runCases(ctx context.Context, request Request, runCase func(context.Context
 					deliveries <- delivery{index, result}
 					continue
 				}
+				var prepared P
+				cleanup := func() {}
+				if prepare != nil {
+					var prepFail *judge.CaseResult
+					prepared, cleanup, prepFail = prepare(ctx, index)
+					if prepFail != nil {
+						if ctx.Err() != nil {
+							deliveries <- delivery{index, result}
+							continue
+						}
+						started <- index
+						cutoff.finish(test.Group, *prepFail)
+						deliveries <- delivery{index, *prepFail}
+						continue
+					}
+					if skip(ctx) {
+						cleanup()
+						deliveries <- delivery{index, result}
+						continue
+					}
+				}
 				execute := func(ctx context.Context) {
 					if skip(ctx) {
 						return
 					}
 					started <- index
-					result = runCase(ctx, index)
+					result = runCase(ctx, index, prepared)
 					if ctx.Err() == nil {
 						cutoff.finish(test.Group, result)
 					}
@@ -133,6 +167,7 @@ func runCases(ctx context.Context, request Request, runCase func(context.Context
 						execute(ctx)
 					}()
 				}
+				cleanup()
 				deliveries <- delivery{index, result}
 			}
 		}()

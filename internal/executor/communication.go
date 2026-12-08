@@ -89,12 +89,17 @@ func (CommunicationExecutor) Execute(ctx context.Context, request Request) judge
 		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, "unsupported communication mode"), start, time.Now())
 	}
 	request.report(judge.ProgressCompiled, -1, nil)
-	results := runCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
-		if job.Config.Communication.Mode == judge.CommunicationSingleSource {
-			return runInteractiveCase(ctx, request, index, stages[judge.RoleMain], interactorBuild.Executable)
-		}
-		return runCommunicationCase(ctx, request, index, stages, interactorBuild.Executable)
-	})
+	results := runPreparedCases(ctx, request,
+		func(ctx context.Context, index int) (stagedCaseFiles, func(), *judge.CaseResult) {
+			return prepareCaseForRun(ctx, request, index, true)
+		},
+		func(ctx context.Context, index int, files stagedCaseFiles) judge.CaseResult {
+			if job.Config.Communication.Mode == judge.CommunicationSingleSource {
+				return runPreparedInteractiveCase(ctx, request, index, stages[judge.RoleMain], interactorBuild.Executable, files)
+			}
+			return runPreparedCommunicationCase(ctx, request, index, stages, interactorBuild.Executable, files)
+		},
+	)
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }
 
@@ -144,9 +149,18 @@ func linkedProgramFactory(binary string) programFactory {
 	}
 }
 
+func runCommunicationCase(ctx context.Context, request Request, index int, stages map[string]programFactory, interactorPath string) judge.CaseResult {
+	files, cleanup, prepFail := prepareCaseForRun(ctx, request, index, true)
+	if prepFail != nil {
+		return *prepFail
+	}
+	defer cleanup()
+	return runPreparedCommunicationCase(ctx, request, index, stages, interactorPath, files)
+}
+
 // A uses the interactor's stdin/stdout. argv[4] and argv[5] are B's
 // stdout-reader and stdin-writer FIFO paths. The same interactor stays alive.
-func runCommunicationCase(ctx context.Context, request Request, index int, stages map[string]programFactory, interactorPath string) (returned judge.CaseResult) {
+func runPreparedCommunicationCase(ctx context.Context, request Request, index int, stages map[string]programFactory, interactorPath string, files stagedCaseFiles) (returned judge.CaseResult) {
 	job, test := request.Job, request.Job.Tests[index]
 	base := caseResult(job, index, test, judge.VerdictSystemError, 0)
 	dir, err := os.MkdirTemp(request.WorkRoot, "communication-case-")
@@ -186,13 +200,7 @@ func runCommunicationCase(ctx context.Context, request Request, index int, stage
 		}
 		previewCaseFile(&returned, "checkerOutput", checkerStderrPath)
 	}()
-	input, answer := filepath.Join(dir, "input"), filepath.Join(dir, "answer")
-	if err := stageCaseFile(ctx, request, test.Input, judge.FileInput, input, "input"); err != nil {
-		return fetchCaseFailure(base, err)
-	}
-	if err := stageCaseFile(ctx, request, test.Answer, judge.FileAnswer, answer, "answer"); err != nil {
-		return fetchCaseFailure(base, err)
-	}
+	input, answer := files.Input, files.Answer
 	interactorDir := filepath.Join(dir, "interactor")
 	output := filepath.Join(dir, "judging-output")
 	if err := os.WriteFile(output, nil, 0600); err != nil {

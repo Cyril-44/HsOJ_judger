@@ -19,6 +19,7 @@ import (
 	"github.com/cyril/HsOJ_judger/internal/judge"
 	"github.com/cyril/HsOJ_judger/internal/safefile"
 	"github.com/cyril/HsOJ_judger/internal/sandbox"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -158,6 +159,27 @@ func (e Evaluator) Check(ctx context.Context, request FileRequest) Outcome {
 	}
 }
 
+// openTrustedRegular opens a worker-verified regular file (such as a cached
+// read-only input or answer blob) while still blocking symlinks and special
+// files. Unlike safefile.Open, it permits link counts > 1 for shared cache entries.
+func openTrustedRegular(path string) (*os.File, os.FileMode, error) {
+	how := &unix.OpenHow{
+		Flags:   uint64(os.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK | unix.O_NOFOLLOW),
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	}
+	fd, err := unix.Openat2(unix.AT_FDCWD, path, how)
+	if err != nil {
+		return nil, 0, &os.PathError{Op: "open trusted file", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("trusted file must be a regular file")
+	}
+	return f, os.FileMode(stat.Mode & 0777), nil
+}
+
 // defaultFiles compares ignoring trailing whitespace on each line and trailing
 // newlines, which is the v3 default grading policy.
 func defaultFiles(ctx context.Context, request FileRequest) Outcome {
@@ -166,7 +188,7 @@ func defaultFiles(ctx context.Context, request FileRequest) Outcome {
 		return Outcome{Message: "read output failed", Fatal: true}
 	}
 	defer actual.Close()
-	expected, err := safefile.Open(request.AnswerPath)
+	expected, _, err := openTrustedRegular(request.AnswerPath)
 	if err != nil {
 		return Outcome{Message: "read answer failed", Fatal: true}
 	}
@@ -200,28 +222,47 @@ func (e Evaluator) testlib(ctx context.Context, request FileRequest) Outcome {
 	// 0077). The checker uses a separate sandbox UID, so explicitly grant
 	// read access to its three regular files before mounting them read-only.
 	// Their private host ancestors remain inaccessible to other host users.
-	for _, path := range []string{request.InputPath, request.ActualPath, request.AnswerPath} {
-		file, err := safefile.Open(path)
+	actualFile, err := safefile.Open(request.ActualPath)
+	if err != nil {
+		return Outcome{Message: "prepare checker files failed", Fatal: true}
+	}
+	err = actualFile.Chmod(0644)
+	closeErr := actualFile.Close()
+	if err != nil || closeErr != nil {
+		return Outcome{Message: "prepare checker files failed", Fatal: true}
+	}
+	for _, path := range []string{request.InputPath, request.AnswerPath} {
+		file, perm, err := openTrustedRegular(path)
 		if err != nil {
 			return Outcome{Message: "prepare checker files failed", Fatal: true}
 		}
-		err = file.Chmod(0644)
+		var chmodErr error
+		if perm&0004 == 0 {
+			chmodErr = file.Chmod(0644)
+		}
 		closeErr := file.Close()
-		if err != nil || closeErr != nil {
+		if chmodErr != nil || closeErr != nil {
 			return Outcome{Message: "prepare checker files failed", Fatal: true}
 		}
 	}
 	stdout := filepath.Join(dir, "checker.stdout")
 	stderr := filepath.Join(dir, "checker.stderr")
-	// The checker binary lives in its compile workspace; both it and the case
-	// files must be visible inside the sandbox.
-	mounts := []sandbox.Mount{{Host: request.PrivateDir, Container: request.PrivateDir, ReadOnly: true}}
-	if executableDir := filepath.Dir(request.ExecutablePath); executableDir != request.PrivateDir {
-		mounts = append(mounts, sandbox.Mount{Host: executableDir, Container: executableDir, ReadOnly: true})
+	// Expose each unique parent directory read-only so cached 0444 input/answer
+	// blobs and the case output are visible without copying into a shared dir.
+	var mounts []sandbox.Mount
+	seenDirs := make(map[string]bool, 5)
+	addReadOnlyDir := func(hostDir string) {
+		if hostDir == "" || hostDir == "." || seenDirs[hostDir] {
+			return
+		}
+		seenDirs[hostDir] = true
+		mounts = append(mounts, sandbox.Mount{Host: hostDir, Container: hostDir, ReadOnly: true})
 	}
-	if actualDir := filepath.Dir(request.ActualPath); actualDir != request.PrivateDir {
-		mounts = append(mounts, sandbox.Mount{Host: actualDir, Container: actualDir, ReadOnly: true})
-	}
+	addReadOnlyDir(request.PrivateDir)
+	addReadOnlyDir(filepath.Dir(request.InputPath))
+	addReadOnlyDir(filepath.Dir(request.ActualPath))
+	addReadOnlyDir(filepath.Dir(request.AnswerPath))
+	addReadOnlyDir(filepath.Dir(request.ExecutablePath))
 	result := e.Runner.Run(ctx, sandbox.Command{
 		Program: request.ExecutablePath,
 		CPU:     request.CPU, HasCPU: request.HasCPU,
@@ -495,7 +536,7 @@ func tokenFiles(ctx context.Context, request FileRequest) Outcome {
 		return Outcome{Message: "read output failed", Fatal: true}
 	}
 	defer actual.Close()
-	expected, err := safefile.Open(request.AnswerPath)
+	expected, _, err := openTrustedRegular(request.AnswerPath)
 	if err != nil {
 		return Outcome{Message: "read answer failed", Fatal: true}
 	}

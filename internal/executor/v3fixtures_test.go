@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cyril/HsOJ_judger/internal/compiler"
@@ -24,6 +25,7 @@ type fakeStore struct {
 	mu          sync.Mutex
 	objects     map[string][]byte
 	uploads     map[string]artifactUpload
+	loads       atomic.Int64
 	nextID      int
 	artifactErr error
 }
@@ -108,6 +110,7 @@ func (f *fakeStore) corrupt(id string) {
 }
 
 func (f *fakeStore) Load(_ context.Context, _ judge.StorageSpec, entry judge.FileEntry, destination string) error {
+	f.loads.Add(1)
 	f.mu.Lock()
 	data, ok := f.objects[entry.ID]
 	f.mu.Unlock()

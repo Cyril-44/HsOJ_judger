@@ -1,11 +1,16 @@
 package executor
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/cyril/HsOJ_judger/internal/compiler"
 	"github.com/cyril/HsOJ_judger/internal/judge"
+	"github.com/cyril/HsOJ_judger/internal/object"
+	"github.com/cyril/HsOJ_judger/internal/sandbox"
 )
 
 func TestApplyLanguageConfigAddsHSOJDefault(t *testing.T) {
@@ -300,5 +305,183 @@ func TestFileIORedirect(t *testing.T) {
 	got := runRequest(t, b.job2(), b.store)
 	if got.Verdict != judge.VerdictAccepted {
 		t.Fatalf("fileIO verdict: %v score=%d msg=%.200s", got.Verdict, got.Score, got.Message)
+	}
+}
+
+func TestFileIOZeroCopyReadOnlyInputAndHardlinkOutputRejection(t *testing.T) {
+	cache, err := object.NewCache(filepath.Join(t.TempDir(), "micro-cache"), 1<<20, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := newJobBuilder(judge.ProblemTraditional, "python")
+	input := b.addFile(judge.FileInput, []byte("21\n"))
+	answer := b.addFile(judge.FileAnswer, []byte("42\n"))
+	b.job.Tests = []judge.TestCase{{CaseID: "io", Group: 1, Scoring: judge.ScoringSum, Input: input, Answer: answer}}
+	b.job.Config.FileIO = &judge.FileIOConfig{Input: "data.in", Output: "data.out"}
+
+	// Submission 1: prove data.in is hard-linked (nlink >= 2), strictly read-only
+	// (opening for write/append fails with PermissionError), and even unlinking
+	// data.in inside runDir leaves the cached input untouched for Submission 2.
+	sub1 := strings.Join([]string{
+		"import errno, os",
+		"st = os.stat('data.in')",
+		"assert st.st_nlink >= 2, f'expected zero-copy hardlink, got nlink={st.st_nlink}'",
+		"assert (st.st_mode & 0o222) == 0, f'input file has write bits: {oct(st.st_mode)}'",
+		"for mode in ('w', 'a', 'r+'):",
+		"  try:",
+		"    open('data.in', mode).close()",
+		"    raise SystemExit('input file was writable in mode ' + mode)",
+		"  except PermissionError:",
+		"    pass",
+		"val = int(open('data.in', 'r').read().strip())",
+		"os.unlink('data.in')",
+		"open('data.in', 'w').write('999999\\n')",
+		"open('data.out', 'w').write(f'{val * 2}\\n')",
+	}, "\n")
+	b.source([]byte(sub1))
+	req1 := testRequest(t, b.job2(), b.store)
+	req1.ObjectCache = cache
+	req1.Files.Cache = cache
+	res1 := (TraditionalExecutor{}).Execute(t.Context(), req1)
+	if res1.Verdict != judge.VerdictAccepted {
+		t.Fatalf("sub1 verdict=%v case=%+v", res1.Verdict, res1.CaseResults)
+	}
+	// Total loads after sub1: 1 source + 1 input + 1 answer = 3.
+	if got := b.store.loads.Load(); got != 3 {
+		t.Fatalf("loads after sub1 = %d, want 3", got)
+	}
+
+	// Submission 2: tries to cheat by hardlinking data.in -> data.out; safefile
+	// rejects Nlink != 1 so output is treated as missing (WA), and input/answer
+	// hit the micro-cache with 0 new testdata downloads.
+	b.job.Sources = nil
+	b.source([]byte("import os\nos.link('data.in', 'data.out')\n"))
+	req2 := testRequest(t, b.job2(), b.store)
+	req2.ObjectCache = cache
+	req2.Files.Cache = cache
+	res2 := (TraditionalExecutor{}).Execute(t.Context(), req2)
+	if res2.Verdict != judge.VerdictWrongAnswer {
+		t.Fatalf("hardlink output trick verdict=%v, want wrong_answer (%+v)", res2.Verdict, res2.CaseResults)
+	}
+	// Only the new source file was loaded (+1 -> 4).
+	if got := b.store.loads.Load(); got != 4 {
+		t.Fatalf("loads after sub2 = %d, want 4 (testdata must hit cache)", got)
+	}
+
+	// Submission 3: normal solution still reads original uncorrupted "21\n" from cache!
+	b.job.Sources = nil
+	b.source([]byte("x = int(open('data.in').read())\nopen('data.out', 'w').write(f'{x * 2}\\n')\n"))
+	req3 := testRequest(t, b.job2(), b.store)
+	req3.ObjectCache = cache
+	req3.Files.Cache = cache
+	res3 := (TraditionalExecutor{}).Execute(t.Context(), req3)
+	if res3.Verdict != judge.VerdictAccepted {
+		t.Fatalf("sub3 after unlink attempt verdict=%v case=%+v", res3.Verdict, res3.CaseResults)
+	}
+	if got := b.store.loads.Load(); got != 5 {
+		t.Fatalf("loads after sub3 = %d, want 5", got)
+	}
+}
+
+func TestMicroCacheOptimizesBatchTestAcrossContestants(t *testing.T) {
+	cache, err := object.NewCache(filepath.Join(t.TempDir(), "batch-cache"), 1<<20, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := newJobBuilder(judge.ProblemTraditional, "python")
+	for i := 1; i <= 4; i++ {
+		b.testCase(fmt.Sprintf("c%d", i), fmt.Sprintf("%d\n", i), fmt.Sprintf("%d\n", i*10))
+	}
+	headerID := b.addFile(judge.FileWrap, []byte("SCALE = 10\n"))
+	b.job.Config.Wrap = &judge.WrapConfig{Prepend: &judge.FileRef{FileID: headerID}}
+
+	const contestants = 6
+	for c := 0; c < contestants; c++ {
+		b.job.Sources = nil
+		b.source([]byte(fmt.Sprintf("# contestant %d\nprint(int(input()) * SCALE)\n", c)))
+		req := testRequest(t, b.job2(), b.store)
+		req.ObjectCache = cache
+		req.Files.Cache = cache
+		res := (TraditionalExecutor{}).Execute(t.Context(), req)
+		if res.Verdict != judge.VerdictAccepted {
+			t.Fatalf("contestant %d verdict=%v cases=%+v", c, res.Verdict, res.CaseResults)
+		}
+	}
+	// Expected downloads across 6 contestants * (4 inputs + 4 answers + 1 wrap + 1 source):
+	// Without cache: 6 * 10 = 60 loads.
+	// With micro-cache: 4 inputs + 4 answers + 1 wrap + 6 unique sources = 15 loads!
+	if got, want := b.store.loads.Load(), int64(4+4+1+contestants); got != want {
+		t.Fatalf("batch loads = %d, want %d (expected micro-cache hit on every shared asset)", got, want)
+	}
+}
+
+func TestRealIsolateFileIOZeroCopyInputStrictlyReadOnly(t *testing.T) {
+	if os.Getenv("JUDGE_SECURITY_REAL_ISOLATE") != "1" {
+		t.Skip("requires a judge host with isolate; set JUDGE_SECURITY_REAL_ISOLATE=1")
+	}
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := object.NewCache(filepath.Join(root, "micro-cache"), 1<<20, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := sandbox.NewIsolateRunner("/usr/bin/isolate", 964)
+	b := newJobBuilder(judge.ProblemTraditional, "cpp")
+	input := b.addFile(judge.FileInput, []byte("21\n"))
+	answer := b.addFile(judge.FileAnswer, []byte("42\n"))
+	b.job.Tests = []judge.TestCase{{CaseID: "io", Group: 1, Scoring: judge.ScoringSum, Input: input, Answer: answer}}
+	b.job.Config.FileIO = &judge.FileIOConfig{Input: "data.in", Output: "data.out"}
+	checkerSrc := "#include \"testlib.h\"\nint main(int argc,char** argv){registerTestlibCmd(argc,argv);int inV=inf.readInt(),got=ouf.readInt(),want=ans.readInt();if(inV*2!=want||got!=want)quitf(_wa,\"bad\");quitf(_ok,\"ok\");}\n"
+	b.job.Config.Checker = &judge.CheckerConfig{
+		Kind:   judge.CheckerTestlib,
+		Source: &judge.FileRef{FileID: b.addFile(judge.FileChecker, []byte(checkerSrc))},
+	}
+
+	cppProbe := strings.Join([]string{
+		"#include <cstdio>",
+		"#include <sys/stat.h>",
+		"#include <unistd.h>",
+		"int main() {",
+		"  if (chmod(\"data.in\", 0666) == 0) return 11;",
+		"  if (truncate(\"data.in\", 0) == 0) return 12;",
+		"  if (fopen(\"data.in\", \"w\") != nullptr) return 13;",
+		"  if (fopen(\"data.in\", \"a\") != nullptr) return 14;",
+		"  if (fopen(\"data.in\", \"r+\") != nullptr) return 15;",
+		"  FILE* in = fopen(\"data.in\", \"r\");",
+		"  if (!in) return 16;",
+		"  int x = 0;",
+		"  if (fscanf(in, \"%d\", &x) != 1) return 17;",
+		"  fclose(in);",
+		"  FILE* out = fopen(\"data.out\", \"w\");",
+		"  fprintf(out, \"%d\\n\", x * 2);",
+		"  fclose(out);",
+		"  return 0;",
+		"}",
+	}, "\n")
+
+	for run := 0; run < 2; run++ {
+		b.job.Sources = nil
+		b.source([]byte(cppProbe))
+		jobWork := filepath.Join(root, fmt.Sprintf("job-%d", run))
+		if err := os.MkdirAll(jobWork, 0700); err != nil {
+			t.Fatal(err)
+		}
+		req := testRequest(t, b.job2(), b.store)
+		req.WorkRoot = jobWork
+		req.Runner = runner
+		req.Compiler.Runner = runner
+		req.ObjectCache = cache
+		req.Files = NewFileStore(b.job2(), object.NewRegistry(b.store), jobWork)
+		req.Files.Cache = cache
+		res := (TraditionalExecutor{}).Execute(t.Context(), req)
+		if res.Verdict != judge.VerdictAccepted {
+			t.Fatalf("real isolate run %d verdict=%v msg=%q cases=%+v", run, res.Verdict, res.Message, res.CaseResults)
+		}
+	}
+	// 1 input + 1 answer + 1 checker + 2 sources = 5 total loads across 2 full Isolate runs.
+	if got := b.store.loads.Load(); got != 5 {
+		t.Fatalf("real isolate loads = %d, want 5", got)
 	}
 }

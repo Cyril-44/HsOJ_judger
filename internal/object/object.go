@@ -93,35 +93,17 @@ func materialize(ctx context.Context, source io.Reader, entry judge.FileEntry, d
 	if got := hex.EncodeToString(hash.Sum(nil)); got != entry.SHA256 {
 		return ErrChecksum
 	}
-	if err := temp.Sync(); err != nil {
-		return err
-	}
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	// Re-read the staged object after the transfer. This catches truncated or
-	// concurrently modified sources and guarantees the sandbox sees verified bytes.
-	verify, err := os.Open(tempName)
-	if err != nil {
+	if err := os.Chmod(tempName, 0644); err != nil {
 		return err
-	}
-	hash2 := sha256.New()
-	size2, err := io.Copy(hash2, verify)
-	closeErr := verify.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if size2 != entry.Bytes || hex.EncodeToString(hash2.Sum(nil)) != entry.SHA256 {
-		return ErrChecksum
 	}
 	if err := os.Rename(tempName, destination); err != nil {
 		return err
 	}
 	committed = true
-	return os.Chmod(destination, 0644)
+	return nil
 }
 
 func validateDestination(destination string) error {

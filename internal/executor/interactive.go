@@ -62,11 +62,16 @@ func (InteractiveExecutor) Execute(ctx context.Context, request Request) judge.J
 			defer plan.build.Cleanup()
 		}
 	}
-	results := runCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
-		return runInteractiveCase(ctx, request, index, func(dir string) (string, []string, error) {
-			return stageProgramIn(userBuild, dir)
-		}, interactorBuild.Executable, plan)
-	})
+	results := runPreparedCases(ctx, request,
+		func(ctx context.Context, index int) (stagedCaseFiles, func(), *judge.CaseResult) {
+			return prepareCaseForRun(ctx, request, index, true)
+		},
+		func(ctx context.Context, index int, files stagedCaseFiles) judge.CaseResult {
+			return runPreparedInteractiveCase(ctx, request, index, func(dir string) (string, []string, error) {
+				return stageProgramIn(userBuild, dir)
+			}, interactorBuild.Executable, files, plan)
+		},
+	)
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }
 
@@ -106,10 +111,10 @@ func languageDefinition(request Request, language string) (compiler.Language, bo
 	return def, ok
 }
 
-// runInteractiveCase runs the testlib interactor against the user program:
+// runPreparedInteractiveCase runs the testlib interactor against the user program:
 // argv = [input, interactor-output, answer]; the interactor's stdout feeds the user's stdin and
 // the user's stdout feeds the interactor's stdin.
-func runInteractiveCase(ctx context.Context, request Request, index int, stage programFactory, interactorPath string, plans ...*checkerPlan) (returned judge.CaseResult) {
+func runPreparedInteractiveCase(ctx context.Context, request Request, index int, stage programFactory, interactorPath string, files stagedCaseFiles, plans ...*checkerPlan) (returned judge.CaseResult) {
 	job := request.Job
 	test := job.Tests[index]
 	base := caseResult(job, index, test, judge.VerdictSystemError, 0)
@@ -143,14 +148,8 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 		previewCaseFile(&returned, "checkerOutput", interactorStderr)
 	}()
 
-	input := filepath.Join(caseDir, "input")
-	answer := filepath.Join(caseDir, "answer")
-	if err := stageCaseFile(ctx, request, test.Input, judge.FileInput, input, "input"); err != nil {
-		return fetchCaseFailure(base, err)
-	}
-	if err := stageCaseFile(ctx, request, test.Answer, judge.FileAnswer, answer, "answer"); err != nil {
-		return fetchCaseFailure(base, err)
-	}
+	input := files.Input
+	answer := files.Answer
 
 	userDir := filepath.Join(caseDir, "user")
 	interactorDir := filepath.Join(caseDir, "interactor")

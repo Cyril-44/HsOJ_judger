@@ -57,9 +57,14 @@ func (TraditionalExecutor) Execute(ctx context.Context, request Request) judge.J
 		}
 	}
 
-	results := runCases(ctx, request, func(ctx context.Context, index int) judge.CaseResult {
-		return runTraditionalCase(ctx, request, index, build, plan)
-	})
+	results := runPreparedCases(ctx, request,
+		func(ctx context.Context, index int) (stagedCaseFiles, func(), *judge.CaseResult) {
+			return prepareCaseForRun(ctx, request, index, !job.RunOnly)
+		},
+		func(ctx context.Context, index int, files stagedCaseFiles) judge.CaseResult {
+			return runTraditionalCase(ctx, request, index, build, plan, files)
+		},
+	)
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
 }
 
@@ -162,7 +167,7 @@ func compileFromPath(ctx context.Context, request Request, language string, defi
 	return result.Build, result
 }
 
-func runTraditionalCase(ctx context.Context, request Request, index int, build *compiler.FileBuild, plan *checkerPlan) (returned judge.CaseResult) {
+func runTraditionalCase(ctx context.Context, request Request, index int, build *compiler.FileBuild, plan *checkerPlan, files stagedCaseFiles) (returned judge.CaseResult) {
 	job := request.Job
 	test := job.Tests[index]
 	base := caseResult(job, index, test, judge.VerdictRuntimeError, 0)
@@ -172,13 +177,12 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 		return base
 	}
 	defer os.RemoveAll(caseDir)
-	privateDir, err := os.MkdirTemp(request.WorkRoot, "private-")
-	if err != nil {
-		base.Verdict, base.Message = judge.VerdictSystemError, "create private case workspace failed"
+	outDir := filepath.Join(caseDir, "out")
+	if err := os.MkdirAll(outDir, 0700); err != nil {
+		base.Verdict, base.Message = judge.VerdictSystemError, "create output workspace failed"
 		return base
 	}
-	defer os.RemoveAll(privateDir)
-	actual := filepath.Join(privateDir, "actual")
+	actual := filepath.Join(outDir, "actual")
 	runDir := filepath.Join(caseDir, "run")
 	stderrPath := filepath.Join(runDir, "stderr")
 	defer func() {
@@ -187,29 +191,18 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 		storeCheckerMessage(&returned)
 	}()
 
-	input := filepath.Join(privateDir, "input")
-	answer := filepath.Join(privateDir, "answer")
-	// The contestant output lives beside input/answer so a single read-only
-	// mount exposes all three files to a testlib checker.
+	input := files.Input
+	answer := files.Answer
 	if err := os.MkdirAll(runDir, 0755); err != nil {
 		base.Verdict, base.Message = judge.VerdictSystemError, "create run workspace failed"
 		return base
 	}
-	if err := stageCaseFile(ctx, request, test.Input, judge.FileInput, input, "input"); err != nil {
-		return fetchCaseFailure(base, err)
-	}
-	// 文件 IO 重定向：把测试点输入复制为运行目录里的命名输入文件，
-	// 程序读它、写同名输出文件；评测读输出文件作为 contestant 输出。
+	// 文件 IO 重定向：通过只读（0444）硬链接暴露测试点输入，零字节拷贝且保证只读。
 	fileIO := job.Config.FileIO
 	if fileIO != nil {
-		if err := copyFileSimple(input, filepath.Join(runDir, fileIO.Input)); err != nil {
+		if err := stageFileIOInput(input, filepath.Join(runDir, fileIO.Input)); err != nil {
 			base.Verdict, base.Message = judge.VerdictSystemError, "stage file-io input failed"
 			return base
-		}
-	}
-	if !job.RunOnly {
-		if err := stageCaseFile(ctx, request, test.Answer, judge.FileAnswer, answer, "answer"); err != nil {
-			return fetchCaseFailure(base, err)
 		}
 	}
 	program, args, err := stageProgram(build, caseDir)
@@ -242,6 +235,9 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	result := request.Runner.Run(ctx, command)
 	fileIOMissing := false
 	if fileIO != nil {
+		if fileIO.Input != fileIO.Output {
+			_ = os.Remove(filepath.Join(runDir, fileIO.Input))
+		}
 		// 把程序写出的输出文件搬到 contestant 输出位置，评测管道不变。
 		if copyErr := copyFileLimit(filepath.Join(runDir, fileIO.Output), actual, 0600, limits.Output()); copyErr != nil {
 			fileIOMissing = true
@@ -274,7 +270,7 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	outcome := (checker.Evaluator{Config: plan.config, Runner: request.Runner}).Check(ctx, checker.FileRequest{
 		InputPath: input, AnswerPath: answer, ActualPath: actual, WorkDir: caseDir,
 		CPU: lease.CPU, HasCPU: true,
-		PrivateDir: privateDir, ExecutablePath: plan.executable, Limits: caseLimits(job, test),
+		ExecutablePath: plan.executable, Limits: caseLimits(job, test),
 	})
 	if outcome.Fatal {
 		base.Verdict, base.Message = judge.VerdictSystemError, outcome.Message
@@ -291,28 +287,6 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	base.Score = clampScore(outcome.Score)
 	base.CheckerMessage = outcome.Message
 	return finish()
-}
-
-// stageCaseFile materializes an optional test file; missing references mean
-// an empty file, matching "缺省即空输入/空答案".
-func stageCaseFile(ctx context.Context, request Request, fileID, kind, destination, name string) error {
-	if fileID == "" {
-		return os.WriteFile(destination, nil, 0644)
-	}
-	if !safeBaseName(name) {
-		return fmt.Errorf("unsafe staged file name %q", name)
-	}
-	entry, err := request.Files.Entry(fileID, kind)
-	if err != nil {
-		return fmt.Errorf("%w: %v", errPath, err)
-	}
-	// Test data lives only in the case directory, which is removed when that
-	// case is complete. The loader still verifies the object before publishing
-	// it at destination, avoiding a job-lifetime cache plus a second copy.
-	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
-		return err
-	}
-	return request.Files.Loader.Load(ctx, request.Files.Job.Storage, entry, destination)
 }
 
 func fetchCaseFailure(base judge.CaseResult, err error) judge.CaseResult {
