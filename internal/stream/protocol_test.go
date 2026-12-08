@@ -76,7 +76,7 @@ func TestEncodeAndParseResultEnvelope(t *testing.T) {
 		CaseResults: []judge.CaseResult{{
 			JobID: "j1", RunID: "r1", CaseID: "c1", CaseNo: 1,
 			Verdict: judge.VerdictAccepted, Score: 100, TimeMS: 3, MemoryKB: 2,
-			OutputFile: &judge.ArtifactRef{ID: "00000000-0000-4000-8000-000000000001", Bytes: 4, SHA256: strings.Repeat("a", 64)},
+			OutputPreview: &judge.CaseArtifactPreview{Preview: "", Bytes: 0},
 		}},
 	}
 	data, err := EncodeResult(result)
@@ -91,8 +91,8 @@ func TestEncodeAndParseResultEnvelope(t *testing.T) {
 		t.Fatal(err)
 	}
 	casePayload := envelope["payload"].(map[string]any)["case_results"].([]any)[0].(map[string]any)
-	if casePayload["output_file"] == nil || casePayload["output"] != nil || casePayload["feed"] != nil || casePayload["stderr"] != nil {
-		t.Fatalf("result did not use artifact-only output fields: %s", data)
+	if casePayload["output_preview"] == nil || casePayload["output_file"] != nil {
+		t.Fatalf("result did not use the preview-only output field: %s", data)
 	}
 	if _, err := ParseResult([]byte(strings.Replace(string(data), `"schema_version":4`, `"schema_version":3`, 1))); err == nil {
 		t.Fatal("accepted a v3 terminal result")

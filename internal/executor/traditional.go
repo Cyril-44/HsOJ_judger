@@ -182,11 +182,9 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	runDir := filepath.Join(caseDir, "run")
 	stderrPath := filepath.Join(runDir, "stderr")
 	defer func() {
-		artifactCtx, cancel := artifactContext(ctx)
-		defer cancel()
-		storeCaseArtifact(artifactCtx, request, &returned, "output", actual)
-		storeCaseArtifact(artifactCtx, request, &returned, "stderr", stderrPath)
-		storeCheckerMessage(artifactCtx, request, &returned, caseDir)
+		previewCaseFile(&returned, "output", actual)
+		previewCaseFile(&returned, "stderr", stderrPath)
+		storeCheckerMessage(&returned)
 	}()
 
 	input := filepath.Join(privateDir, "input")

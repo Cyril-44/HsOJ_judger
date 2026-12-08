@@ -10,13 +10,14 @@ import (
 // streamCapture forwards bytes unchanged while spooling them to a private file.
 // It deliberately never retains transcript bytes in the worker heap.
 type streamCapture struct {
-	pipe    *os.File
-	file    *os.File
-	path    string
-	bytes   int64
-	err     error
-	enabled bool
-	closed  bool
+	pipe        *os.File
+	file        *os.File
+	path        string
+	bytes       int64
+	err         error
+	enabled     bool
+	closed      bool
+	recordLimit int64
 }
 
 func newStreamCaptureAt(pipe *os.File, enabled bool, path string) (*streamCapture, error) {
@@ -27,7 +28,7 @@ func newStreamCaptureAt(pipe *os.File, enabled bool, path string) (*streamCaptur
 	if err != nil {
 		return nil, err
 	}
-	return &streamCapture{pipe: pipe, file: f, path: path, enabled: true}, nil
+	return &streamCapture{pipe: pipe, file: f, path: path, enabled: true, recordLimit: 1024}, nil
 }
 
 func (c *streamCapture) writer() io.WriteCloser {
@@ -39,9 +40,13 @@ func (c *streamCapture) writer() io.WriteCloser {
 func (c *streamCapture) Write(p []byte) (int, error) {
 	n, err := c.pipe.Write(p)
 	c.bytes += int64(n)
-	if c.file != nil && n > 0 {
-		written, fileErr := c.file.Write(p[:n])
-		if fileErr == nil && written != n {
+	if c.file != nil && n > 0 && c.bytes-int64(n) < c.recordLimit {
+		keep := int(c.recordLimit - (c.bytes - int64(n)))
+		if keep > n {
+			keep = n
+		}
+		written, fileErr := c.file.Write(p[:keep])
+		if fileErr == nil && written != keep {
 			fileErr = io.ErrShortWrite
 		}
 		if fileErr != nil && c.err == nil {

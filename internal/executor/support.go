@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -203,53 +202,75 @@ func boundedFileMessage(path string, limit int64) string {
 	return text
 }
 
-// storeCaseArtifact streams a private execution file to object storage. The
-// caller keeps the file alive until this returns; storage failures are verdict
-// system errors because a result without its promised artifact is incomplete.
-func storeCaseArtifact(ctx context.Context, request Request, result *judge.CaseResult, kind, path string) {
-	if request.Artifacts == nil || path == "" {
+// previewCaseFile keeps only a bounded, wire-safe preview of per-case output.
+func previewCaseFile(result *judge.CaseResult, kind, path string) {
+	if path == "" {
 		return
 	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return
 	}
-	if info.Size() == 0 && (kind == "stderr" || kind == "checkerOutput" || kind == "feed") {
-		return
-	}
-	ref, err := request.Artifacts.Store(ctx, request.Job, result.CaseID, kind, path)
-	if err != nil || ref == nil {
-		result.Verdict, result.Score, result.Message = judge.VerdictSystemError, 0, "store artifact failed"
-		return
-	}
+	storeCasePreview(result, kind, path, info.Size())
+}
+
+func storeCasePreview(result *judge.CaseResult, kind, path string, originalBytes int64) {
+	preview := previewFile(path, originalBytes)
 	switch kind {
 	case "output":
-		result.OutputFile = ref
+		result.OutputPreview = preview
 	case "feed":
-		result.FeedFile = ref
+		result.FeedPreview = preview
 	case "stageAOutput":
-		result.StageAOutputFile = ref
+		result.StageAOutputPreview = preview
 	case "stderr":
-		result.StderrFile = ref
+		result.StderrPreview = preview
 	case "checkerOutput":
-		result.CheckerOutputFile = ref
+		result.CheckerOutputPreview = preview
 	}
 }
 
-func artifactContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, 30*time.Second)
+func previewFile(path string, size int64) *judge.CaseArtifactPreview {
+	const previewLimit = 1024
+	f, err := safefile.Open(path)
+	if err != nil {
+		return &judge.CaseArtifactPreview{Preview: "", Bytes: size, Truncated: size > 0}
+	}
+	defer f.Close()
+	data := make([]byte, previewLimit+4)
+	n, _ := io.ReadFull(f, data)
+	text := string(data[:n])
+	invalidUTF8 := !utf8.Valid(data[:n])
+	// Keep control characters out of the JSON preview while retaining line layout.
+	text = strings.Map(func(r rune) rune {
+		if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f {
+			return '\uFFFD'
+		}
+		return r
+	}, text)
+	text, clipped := wireText(text, previewLimit)
+	return &judge.CaseArtifactPreview{Preview: text, Bytes: size, Truncated: size > int64(n) || clipped || invalidUTF8}
 }
 
-func storeCheckerMessage(ctx context.Context, request Request, result *judge.CaseResult, dir string) {
-	if request.Artifacts == nil || result.CheckerMessage == "" {
+func storeCheckerMessage(result *judge.CaseResult) {
+	if result.CheckerMessage == "" {
 		return
 	}
-	path := filepath.Join(dir, "checker-output")
-	if err := os.WriteFile(path, []byte(result.CheckerMessage), 0600); err != nil {
-		result.Verdict, result.Score, result.Message = judge.VerdictSystemError, 0, "store artifact failed"
-		return
-	}
-	storeCaseArtifact(ctx, request, result, "checkerOutput", path)
+	result.CheckerOutputPreview = previewString(result.CheckerMessage)
+}
+
+func previewString(value string) *judge.CaseArtifactPreview {
+	const previewLimit = 1024
+	originalBytes := len(value)
+	valid := utf8.ValidString(value)
+	value = strings.Map(func(r rune) rune {
+		if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f {
+			return '\uFFFD'
+		}
+		return r
+	}, value)
+	value, clipped := wireText(value, previewLimit)
+	return &judge.CaseArtifactPreview{Preview: value, Bytes: int64(originalBytes), Truncated: clipped || !valid}
 }
 
 // wireText ensures JSON encoding cannot expand invalid UTF-8 beyond the

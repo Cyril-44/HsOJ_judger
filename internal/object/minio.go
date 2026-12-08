@@ -144,11 +144,7 @@ func (m *MinioArtifactStore) client() (*minio.Client, error) {
 }
 
 func validArtifactKind(kind string) bool {
-	switch kind {
-	case "output", "feed", "stageAOutput", "stderr", "checkerOutput", "compileOutput":
-		return true
-	}
-	return false
+	return kind == "compileOutput"
 }
 
 func safeArtifactIdentity(job judge.Job, caseID, kind string) bool {

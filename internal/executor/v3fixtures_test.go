@@ -71,6 +71,13 @@ func (f *fakeStore) upload(ref *judge.ArtifactRef) artifactUpload {
 	return f.uploads[ref.ID]
 }
 
+func previewText(preview *judge.CaseArtifactPreview) string {
+	if preview == nil {
+		return ""
+	}
+	return preview.Preview
+}
+
 func newFakeStore() *fakeStore {
 	return &fakeStore{objects: map[string][]byte{}, uploads: map[string]artifactUpload{}}
 }

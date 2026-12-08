@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const SchemaVersion = 3
@@ -310,29 +311,41 @@ type Job struct {
 }
 
 type CaseResult struct {
-	JobID                 string       `json:"job_id"`
-	RunID                 string       `json:"run_id"`
-	CaseID                string       `json:"case_id"`
-	CaseNo                int          `json:"case_no"`
-	Verdict               Verdict      `json:"verdict"`
-	Score                 int          `json:"score"`
-	StageATimeMS          *int64       `json:"stage_a_time_ms,omitempty"`
-	StageBTimeMS          *int64       `json:"stage_b_time_ms,omitempty"`
-	TimeMS                int64        `json:"time_ms"`
-	WallTimeMS            int64        `json:"wall_time_ms,omitempty"`
-	MemoryKB              int64        `json:"peak_memory_kb,omitempty"`
-	OutputBytes           int64        `json:"output_bytes,omitempty"`
-	ExitCode              int          `json:"exit_code,omitempty"`
-	CheckerMessage        string       `json:"checker_message,omitempty"`
-	Message               string       `json:"message,omitempty"`
-	OutputFile            *ArtifactRef `json:"output_file,omitempty"`
-	FeedFile              *ArtifactRef `json:"feed_file,omitempty"`
-	StageAOutputFile      *ArtifactRef `json:"stage_a_output_file,omitempty"`
-	StderrFile            *ArtifactRef `json:"stderr_file,omitempty"`
-	CheckerOutputFile     *ArtifactRef `json:"checker_output_file,omitempty"`
-	OutputTruncated       bool         `json:"output_truncated,omitempty"`
-	FeedTruncated         bool         `json:"feed_truncated,omitempty"`
-	StageAOutputTruncated bool         `json:"stage_a_output_truncated,omitempty"`
+	JobID                 string               `json:"job_id"`
+	RunID                 string               `json:"run_id"`
+	CaseID                string               `json:"case_id"`
+	CaseNo                int                  `json:"case_no"`
+	Verdict               Verdict              `json:"verdict"`
+	Score                 int                  `json:"score"`
+	StageATimeMS          *int64               `json:"stage_a_time_ms,omitempty"`
+	StageBTimeMS          *int64               `json:"stage_b_time_ms,omitempty"`
+	TimeMS                int64                `json:"time_ms"`
+	WallTimeMS            int64                `json:"wall_time_ms,omitempty"`
+	MemoryKB              int64                `json:"peak_memory_kb,omitempty"`
+	OutputBytes           int64                `json:"output_bytes,omitempty"`
+	ExitCode              int                  `json:"exit_code,omitempty"`
+	CheckerMessage        string               `json:"checker_message,omitempty"`
+	Message               string               `json:"message,omitempty"`
+	OutputFile            *ArtifactRef         `json:"output_file,omitempty"`
+	FeedFile              *ArtifactRef         `json:"feed_file,omitempty"`
+	StageAOutputFile      *ArtifactRef         `json:"stage_a_output_file,omitempty"`
+	StderrFile            *ArtifactRef         `json:"stderr_file,omitempty"`
+	CheckerOutputFile     *ArtifactRef         `json:"checker_output_file,omitempty"`
+	OutputPreview         *CaseArtifactPreview `json:"output_preview,omitempty"`
+	FeedPreview           *CaseArtifactPreview `json:"feed_preview,omitempty"`
+	StageAOutputPreview   *CaseArtifactPreview `json:"stage_a_output_preview,omitempty"`
+	StderrPreview         *CaseArtifactPreview `json:"stderr_preview,omitempty"`
+	CheckerOutputPreview  *CaseArtifactPreview `json:"checker_output_preview,omitempty"`
+	OutputTruncated       bool                 `json:"output_truncated,omitempty"`
+	FeedTruncated         bool                 `json:"feed_truncated,omitempty"`
+	StageAOutputTruncated bool                 `json:"stage_a_output_truncated,omitempty"`
+}
+
+// CaseArtifactPreview keeps a small, wire-safe sample of a per-test output.
+type CaseArtifactPreview struct {
+	Preview   string `json:"preview"`
+	Bytes     int64  `json:"bytes"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 // ArtifactRef identifies an opaque, worker-uploaded result artifact.
@@ -893,6 +906,11 @@ func (r *JobResult) Validate() error {
 		for _, ref := range []*ArtifactRef{c.OutputFile, c.FeedFile, c.StageAOutputFile, c.StderrFile, c.CheckerOutputFile} {
 			if err := validateArtifactRef(ref); err != nil {
 				return fmt.Errorf("case_results[%d] artifact: %w", i, err)
+			}
+		}
+		for _, preview := range []*CaseArtifactPreview{c.OutputPreview, c.FeedPreview, c.StageAOutputPreview, c.StderrPreview, c.CheckerOutputPreview} {
+			if preview != nil && (preview.Bytes < 0 || len(preview.Preview) > 1024 || !utf8.ValidString(preview.Preview)) {
+				return fmt.Errorf("case_results[%d] has invalid output preview", i)
 			}
 		}
 		newTotal, overflow := addInt64(total, c.TimeMS)

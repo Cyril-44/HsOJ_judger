@@ -65,11 +65,8 @@ func TestTraditionalAcceptedAndWrongAnswer(t *testing.T) {
 	if got.CaseResults[1].Verdict != judge.VerdictWrongAnswer {
 		t.Fatalf("case-2: %+v", got.CaseResults[1])
 	}
-	if string(b.store.artifact(got.CaseResults[0].OutputFile)) != "ok" {
-		t.Fatalf("output artifact: %q", b.store.artifact(got.CaseResults[0].OutputFile))
-	}
-	if upload := b.store.upload(got.CaseResults[0].OutputFile); upload.kind != "output" || upload.caseID != "case-1" {
-		t.Fatalf("output artifact key metadata: %+v", upload)
+	if previewText(got.CaseResults[0].OutputPreview) != "ok" || len(b.store.uploads) != 0 {
+		t.Fatalf("output preview/persistence: %+v", got.CaseResults[0])
 	}
 	if got.CaseResults[0].CheckerMessage != "output and answer are identical." || got.CaseResults[0].Message != "" {
 		t.Fatalf("accepted default checker diagnostic: %+v", got.CaseResults[0])
@@ -243,9 +240,12 @@ func TestTraditionalPreservesCompleteOutputArtifacts(t *testing.T) {
 		t.Fatalf("verdict=%v cases=%+v", got.Verdict, got.CaseResults)
 	}
 	for _, c := range got.CaseResults {
-		if string(b.store.artifact(c.OutputFile)) != payload || c.OutputTruncated || strings.Contains(c.Message, "truncated") {
-			t.Fatalf("complete output lost: ref=%+v truncated=%v message=%q", c.OutputFile, c.OutputTruncated, c.Message)
+		if c.OutputPreview == nil || c.OutputPreview.Preview != payload[:1024] || c.OutputPreview.Bytes != int64(len(payload)) || !c.OutputPreview.Truncated || c.OutputTruncated {
+			t.Fatalf("output preview contract failed: %+v", c)
 		}
+	}
+	if len(b.store.uploads) != 0 {
+		t.Fatalf("uploaded per-case outputs: %+v", b.store.uploads)
 	}
 	if err := got.Validate(); err != nil {
 		t.Fatal(err)
@@ -257,7 +257,7 @@ func TestOutputOnly(t *testing.T) {
 	b.source([]byte("answer\n"))
 	b.testCase("case-1", "", "answer\n")
 	got := runRequest(t, b.job2(), b.store)
-	if got.Verdict != judge.VerdictAccepted || string(b.store.artifact(got.CaseResults[0].OutputFile)) != "answer\n" {
+	if got.Verdict != judge.VerdictAccepted || previewText(got.CaseResults[0].OutputPreview) != "answer\n" {
 		t.Fatalf("result=%+v case=%+v", got, got.CaseResults[0])
 	}
 	b2 := newJobBuilder(judge.ProblemOutputOnly, "")

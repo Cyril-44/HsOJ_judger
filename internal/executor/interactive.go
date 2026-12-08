@@ -123,14 +123,12 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 	userStderr := filepath.Join(caseDir, "user.stderr")
 	interactorStderr := filepath.Join(caseDir, "interactor.stderr")
 	defer func() {
-		artifactCtx, cancel := artifactContext(ctx)
-		defer cancel()
 		if outputCapture != nil {
 			_ = outputCapture.Close()
 			if outputCapture.err != nil {
 				returned.Verdict, returned.Score, returned.Message = judge.VerdictSystemError, 0, "store artifact failed"
 			}
-			storeCaseArtifact(artifactCtx, request, &returned, "output", outputCapture.path)
+			storeCasePreview(&returned, "output", outputCapture.path, outputCapture.bytes)
 			outputCapture.cleanup()
 		}
 		if feedCapture != nil {
@@ -138,11 +136,11 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 			if feedCapture.err != nil {
 				returned.Verdict, returned.Score, returned.Message = judge.VerdictSystemError, 0, "store artifact failed"
 			}
-			storeCaseArtifact(artifactCtx, request, &returned, "feed", feedCapture.path)
+			storeCasePreview(&returned, "feed", feedCapture.path, feedCapture.bytes)
 			feedCapture.cleanup()
 		}
-		storeCaseArtifact(artifactCtx, request, &returned, "stderr", userStderr)
-		storeCaseArtifact(artifactCtx, request, &returned, "checkerOutput", interactorStderr)
+		previewCaseFile(&returned, "stderr", userStderr)
+		previewCaseFile(&returned, "checkerOutput", interactorStderr)
 	}()
 
 	input := filepath.Join(caseDir, "input")
@@ -187,12 +185,12 @@ func runInteractiveCase(ctx context.Context, request Request, index int, stage p
 	}
 	defer closePipes()
 
-	outputCapture, err = newStreamCaptureAt(userToJudge.writer, recordsInteraction(test), filepath.Join(caseDir, "output.stream"))
+	outputCapture, err = newStreamCaptureAt(userToJudge.writer, true, filepath.Join(caseDir, "output.stream"))
 	if err != nil {
 		base.Message = "create transcript file failed"
 		return base
 	}
-	feedCapture, err = newStreamCaptureAt(judgeToUser.writer, recordsInteraction(test), filepath.Join(caseDir, "feed.stream"))
+	feedCapture, err = newStreamCaptureAt(judgeToUser.writer, true, filepath.Join(caseDir, "feed.stream"))
 	if err != nil {
 		base.Message = "create transcript file failed"
 		return base

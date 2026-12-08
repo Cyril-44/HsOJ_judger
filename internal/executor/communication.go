@@ -161,14 +161,12 @@ func runCommunicationCase(ctx context.Context, request Request, index int, stage
 	stderrPaths := []string{filepath.Join(dir, judge.RoleMain+".stderr"), filepath.Join(dir, judge.RolePartner+".stderr")}
 	checkerStderrPath := filepath.Join(dir, "interactor.stderr")
 	defer func() {
-		artifactCtx, cancel := artifactContext(ctx)
-		defer cancel()
 		if captureA != nil {
 			_ = captureA.Close()
 			if captureA.err != nil {
 				returned.Verdict, returned.Score, returned.Message = judge.VerdictSystemError, 0, "store artifact failed"
 			}
-			storeCaseArtifact(artifactCtx, request, &returned, "stageAOutput", captureA.path)
+			storeCasePreview(&returned, "stageAOutput", captureA.path, captureA.bytes)
 			captureA.cleanup()
 		}
 		if captureB != nil {
@@ -177,16 +175,16 @@ func runCommunicationCase(ctx context.Context, request Request, index int, stage
 				returned.Verdict, returned.Score, returned.Message = judge.VerdictSystemError, 0, "store artifact failed"
 			}
 			if recordBOutput {
-				storeCaseArtifact(artifactCtx, request, &returned, "output", captureB.path)
+				storeCasePreview(&returned, "output", captureB.path, captureB.bytes)
 			}
 			captureB.cleanup()
 		}
 		if err := mergeFiles(stderrArtifact, stderrPaths); err != nil {
 			returned.Verdict, returned.Score, returned.Message = judge.VerdictSystemError, 0, "store artifact failed"
 		} else {
-			storeCaseArtifact(artifactCtx, request, &returned, "stderr", stderrArtifact)
+			previewCaseFile(&returned, "stderr", stderrArtifact)
 		}
-		storeCaseArtifact(artifactCtx, request, &returned, "checkerOutput", checkerStderrPath)
+		previewCaseFile(&returned, "checkerOutput", checkerStderrPath)
 	}()
 	input, answer := filepath.Join(dir, "input"), filepath.Join(dir, "answer")
 	if err := stageCaseFile(ctx, request, test.Input, judge.FileInput, input, "input"); err != nil {

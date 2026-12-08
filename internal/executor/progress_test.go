@@ -223,7 +223,7 @@ func TestTraditionalParallelExecutionKeepsOutputsCPUsAndLiveTimingSeparate(t *te
 	}
 	for i, c := range result.CaseResults {
 		expected := []string{"one\n", "two\n"}[i]
-		if string(b.store.artifact(c.OutputFile)) != expected || c.TimeMS != 7 || c.WallTimeMS != 53 {
+		if previewText(c.OutputPreview) != expected || c.TimeMS != 7 || c.WallTimeMS != 53 {
 			t.Fatalf("case output/timing was mixed: %+v", c)
 		}
 	}

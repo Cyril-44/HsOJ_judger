@@ -132,21 +132,21 @@ func TestArtifactStoreStreams64MiBToPrivateS3(t *testing.T) {
 	store := &MinioArtifactStore{AccessKey: "worker", SecretKey: "secret", Endpoint: strings.TrimPrefix(server.URL, "http://"),
 		Bucket: "hsoj-judge-artifacts", PutTimeout: 30 * time.Second}
 	job := judge.Job{JobID: "job-1", RunID: "run-1", Attempt: 2}
-	ref, err := store.Store(context.Background(), job, "case-1", "output", path)
+	ref, err := store.Store(context.Background(), job, "", "compileOutput", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if ref.Bytes != objectSize || len(ref.SHA256) != 64 || received < objectSize || received > objectSize+(1<<20) {
 		t.Fatalf("artifact ref=%+v received=%d", ref, received)
 	}
-	for name, want := range map[string]string{"hsoj-job-id": "job-1", "hsoj-run-id": "run-1", "hsoj-attempt": "2", "hsoj-case-id": "case-1", "hsoj-kind": "output", "hsoj-sha256": ref.SHA256} {
+	for name, want := range map[string]string{"hsoj-job-id": "job-1", "hsoj-run-id": "run-1", "hsoj-attempt": "2", "hsoj-case-id": "", "hsoj-kind": "compileOutput", "hsoj-sha256": ref.SHA256} {
 		if got := metadata.Get("X-Amz-Meta-" + name); !strings.EqualFold(got, want) {
 			t.Errorf("metadata %s=%q want %q", name, got, want)
 		}
 	}
 }
 
-func TestArtifactStoreUploadsZeroByteOutput(t *testing.T) {
+func TestArtifactStoreUploadsZeroByteCompileDiagnostic(t *testing.T) {
 	var gotBody []byte
 	var gotHeader http.Header
 	var gotLength int64
@@ -178,7 +178,7 @@ func TestArtifactStoreUploadsZeroByteOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &MinioArtifactStore{AccessKey: "worker", SecretKey: "secret", Endpoint: strings.TrimPrefix(server.URL, "http://"), Bucket: "hsoj-judge-artifacts"}
-	ref, err := store.Store(context.Background(), judge.Job{JobID: "job-1", RunID: "run-1", Attempt: 1}, "case-1", "output", path)
+	ref, err := store.Store(context.Background(), judge.Job{JobID: "job-1", RunID: "run-1", Attempt: 1}, "", "compileOutput", path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestArtifactStoreUploadsZeroByteOutput(t *testing.T) {
 		gotLength != -1 || len(gotTransfer) != 1 || gotTransfer[0] != "chunked" {
 		t.Fatalf("invalid zero-byte signed upload ref=%+v body=%q content_length=%d transfer=%v headers=%v", ref, gotBody, gotLength, gotTransfer, gotHeader)
 	}
-	if gotHeader.Get("X-Amz-Meta-Hsoj-Kind") != "output" || gotHeader.Get("X-Amz-Meta-Hsoj-Sha256") != ref.SHA256 {
+	if gotHeader.Get("X-Amz-Meta-Hsoj-Kind") != "compileOutput" || gotHeader.Get("X-Amz-Meta-Hsoj-Sha256") != ref.SHA256 {
 		t.Fatalf("zero-byte upload metadata missing: %v", gotHeader)
 	}
 }
@@ -196,14 +196,14 @@ func TestArtifactStoreRequiresKindSpecificCaseIdentity(t *testing.T) {
 	store := &MinioArtifactStore{}
 	job := judge.Job{JobID: "job-1", RunID: "run-1", Attempt: 1}
 	for _, input := range []struct{ caseID, kind string }{
-		{"", "output"}, {"case/escape", "output"}, {"case-1", "compileOutput"}, {"case-1", "unknown"},
+		{"", "output"}, {"case-1", "output"}, {"", "feed"}, {"", "stageAOutput"}, {"", "stderr"}, {"", "checkerOutput"}, {"case-1", "compileOutput"}, {"case-1", "unknown"},
 	} {
 		if _, err := store.Store(context.Background(), job, input.caseID, input.kind, "/does/not/matter"); err == nil {
 			t.Errorf("accepted caseID=%q kind=%q", input.caseID, input.kind)
 		}
 	}
-	if !safeArtifactIdentity(job, "", "compileOutput") || !safeArtifactIdentity(job, "case-1", "checkerOutput") {
-		t.Fatal("rejected a valid compile/per-case artifact identity")
+	if !safeArtifactIdentity(job, "", "compileOutput") || validArtifactKind("output") || validArtifactKind("feed") || validArtifactKind("checkerOutput") {
+		t.Fatal("artifact store must accept only compile diagnostics")
 	}
 }
 

@@ -60,10 +60,8 @@ func gradeOutputOnlyCase(ctx context.Context, request Request, plan *checkerPlan
 	}
 	defer os.RemoveAll(caseDir)
 	defer func() {
-		artifactCtx, cancel := artifactContext(ctx)
-		defer cancel()
-		storeCaseArtifact(artifactCtx, request, &returned, "output", submissionPath)
-		storeCheckerMessage(artifactCtx, request, &returned, caseDir)
+		previewCaseFile(&returned, "output", submissionPath)
+		storeCheckerMessage(&returned)
 	}()
 	input := filepath.Join(caseDir, "input")
 	if err := stageCaseFile(ctx, request, test.Input, judge.FileInput, input, "input"); err != nil {

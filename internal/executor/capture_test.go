@@ -5,15 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
+	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/cyril/HsOJ_judger/internal/compiler"
 	"github.com/cyril/HsOJ_judger/internal/judge"
-	"io"
-	"os"
-	"testing"
 )
 
 func TestCompileDiagnosticsStayValidAndBoundedAfterJSONEncoding(t *testing.T) {
@@ -67,14 +68,14 @@ func TestCompileTerminalStreamsAndCleansDiagnosticFile(t *testing.T) {
 	}
 }
 
-func TestArtifactUploadFailureBecomesSystemError(t *testing.T) {
+func TestPerCaseOutputDoesNotUseArtifactStorage(t *testing.T) {
 	b := newJobBuilder(judge.ProblemTraditional, "python")
 	b.source([]byte("print('captured')\n"))
 	b.testCase("case-1", "", "")
 	b.store.artifactErr = errors.New("storage unavailable")
 	result := runRequest(t, b.job2(), b.store)
-	if result.Verdict != judge.VerdictSystemError || result.CaseResults[0].Verdict != judge.VerdictSystemError || result.CaseResults[0].Message != "store artifact failed" || result.CaseResults[0].OutputFile != nil {
-		t.Fatalf("artifact failure was not surfaced deterministically: %+v", result)
+	if result.Verdict != judge.VerdictWrongAnswer || previewText(result.CaseResults[0].OutputPreview) != "captured\n" || len(b.store.uploads) != 0 {
+		t.Fatalf("per-case output was stored or lost: %+v", result)
 	}
 }
 
@@ -100,14 +101,35 @@ func TestCompleteCapturePreservesForwardedStream(t *testing.T) {
 		}
 		if enabled {
 			spooled, err := os.ReadFile(capture.path)
-			if err != nil || !bytes.Equal(spooled, payload) {
-				t.Fatal("capture omitted or inlined stream bytes")
+			if err != nil || !bytes.Equal(spooled, payload[:1024]) {
+				t.Fatal("capture did not enforce the preview cap")
 			}
 			capture.cleanup()
 		}
 		if !enabled && capture.path != "" {
 			t.Fatal("disabled capture allocated a recording")
 		}
+	}
+}
+
+func TestCasePreviewBoundsAndSanitizesOutput(t *testing.T) {
+	dir := t.TempDir()
+	large := filepath.Join(dir, "large")
+	payload := append(bytes.Repeat([]byte("x"), 1023), 0xff, 'z')
+	if err := os.WriteFile(large, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	preview := previewFile(large, int64(len(payload)))
+	if len(preview.Preview) > 1024 || !preview.Truncated || preview.Bytes != int64(len(payload)) || !utf8.ValidString(preview.Preview) {
+		t.Fatalf("invalid bounded preview: %+v", preview)
+	}
+	empty := filepath.Join(dir, "empty")
+	if err := os.WriteFile(empty, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	preview = previewFile(empty, 0)
+	if preview == nil || preview.Preview != "" || preview.Bytes != 0 || preview.Truncated {
+		t.Fatalf("empty output preview lost: %+v", preview)
 	}
 }
 func TestInteractiveRecordingCanBeDisabledWithoutChangingResult(t *testing.T) {
@@ -122,17 +144,14 @@ int main(int argc,char** argv){registerInteraction(argc,argv);int expected=ans.r
 		b.job.Config.Interactor = &judge.FileRef{FileID: b.addFile(judge.FileInteractor, []byte(source))}
 		result := runRequest(t, b.job2(), b.store)
 		c := result.CaseResults[0]
-		if result.Verdict != judge.VerdictAccepted || string(b.store.artifact(c.StderrFile)) != "user diagnostic\n" {
+		if result.Verdict != judge.VerdictAccepted || previewText(c.StderrPreview) != "user diagnostic\n" {
 			t.Fatalf("result=%+v", result)
 		}
-		if enabled && (string(b.store.artifact(c.OutputFile)) != "42\n" || string(b.store.artifact(c.FeedFile)) != "42\n") {
+		if previewText(c.OutputPreview) != "42\n" || previewText(c.FeedPreview) != "42\n" {
 			t.Fatal("recording missing")
 		}
-		if enabled && (b.store.upload(c.OutputFile).kind != "output" || b.store.upload(c.FeedFile).kind != "feed") {
-			t.Fatal("transcript artifacts used unexpected kinds")
-		}
-		if !enabled && (c.OutputFile != nil || c.FeedFile != nil) {
-			t.Fatal("recording was not disabled")
+		if c.OutputFile != nil || c.FeedFile != nil || len(b.store.uploads) != 0 {
+			t.Fatal("per-case transcript was persisted")
 		}
 	}
 }

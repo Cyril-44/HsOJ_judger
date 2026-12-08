@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
 			result := (OutputOnlyExecutor{}).Execute(request.Context, request)
 			want := []judge.Verdict{judge.VerdictAccepted, judge.VerdictAccepted, judge.VerdictWrongAnswer}
 			for i, verdict := range want {
-				if result.CaseResults[i].Verdict != verdict || string(b.store.artifact(result.CaseResults[i].OutputFile)) != []string{"10\n", "20\n", "20\n"}[i] {
+				if result.CaseResults[i].Verdict != verdict || previewText(result.CaseResults[i].OutputPreview) != []string{"10\n", "20\n", "20\n"}[i] {
 					t.Fatalf("case %d: %+v", i, result.CaseResults[i])
 				}
 			}

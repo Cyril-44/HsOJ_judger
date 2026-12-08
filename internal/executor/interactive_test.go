@@ -32,8 +32,8 @@ func TestInteractiveExecutor(t *testing.T) {
 	if got.Verdict != judge.VerdictAccepted {
 		t.Fatalf("result=%+v case=%+v", got, got.CaseResults[0])
 	}
-	if string(b.store.artifact(got.CaseResults[0].OutputFile)) != "PING\n" || string(b.store.artifact(got.CaseResults[0].FeedFile)) != "PING\n" {
-		t.Fatalf("artifacts output=%q feed=%q", b.store.artifact(got.CaseResults[0].OutputFile), b.store.artifact(got.CaseResults[0].FeedFile))
+	if previewText(got.CaseResults[0].OutputPreview) != "PING\n" || previewText(got.CaseResults[0].FeedPreview) != "PING\n" {
+		t.Fatalf("previews output=%q feed=%q", previewText(got.CaseResults[0].OutputPreview), previewText(got.CaseResults[0].FeedPreview))
 	}
 }
 
