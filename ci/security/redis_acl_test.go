@@ -3,8 +3,10 @@ package security
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -248,5 +250,103 @@ func TestDeploymentACLAllowsDeliveryAndLimitsEachIdentity(t *testing.T) {
 	}
 	if err := operator.Ping(ctx).Err(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The additive upgrade previously left the Worker with separate selectors for
+// the jobs stream and result idempotency key. Redis requires a single selector
+// to authorize the two KEYS passed to leased terminal publication.
+func TestDeploymentACLAdditiveUpgradeAllowsLeasedTerminalPublish(t *testing.T) {
+	admin := isolatedRedis(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	jobs := stream.JobStream + ":ranked"
+	idempotency := "oj:idempotency:judge-result"
+	resultStream := stream.ResultStream
+	if err := admin.Do(ctx, "ACL", "SETUSER", "hsoj-judge", "reset", "on", ">fixture-password",
+		"+ping", "+hello", "+client|setinfo", "+eval", "+evalsha",
+		"(~"+jobs+" +xgroup|create +xreadgroup +xpending +xack +xadd)",
+		"(~"+idempotency+":* +exists +set)",
+		"(~"+resultStream+" +xadd)").Err(); err != nil {
+		t.Fatal(err)
+	}
+	worker := redis.NewClient(&redis.Options{Network: "unix", Addr: admin.Options().Addr,
+		Username: "hsoj-judge", Password: "fixture-password", ContextTimeoutEnabled: true})
+	t.Cleanup(func() { worker.Close() })
+	if err := worker.Ping(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.XGroupCreateMkStream(ctx, jobs, stream.JobGroup, "0-0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.XAdd(ctx, &redis.XAddArgs{Stream: jobs, Values: map[string]any{"payload": `{}`}}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := worker.XReadGroup(ctx, &redis.XReadGroupArgs{Group: stream.JobGroup,
+		Consumer: "acl-upgrade", Streams: []string{jobs, ">"}, Count: 1}).Result()
+	if err != nil || len(got) != 1 || len(got[0].Messages) != 1 {
+		t.Fatalf("read leased job: got=%v err=%v", got, err)
+	}
+	message := got[0].Messages[0]
+	lease := stream.JobLease{Stream: jobs, Group: stream.JobGroup, Consumer: "acl-upgrade", MessageID: message.ID}
+	publisher := stream.RedisPublisher{Client: worker, Stream: resultStream,
+		Idempotency: idempotency, TTL: time.Hour}
+	result := judge.JobResult{JobID: "acl-upgrade-job", RunID: "run-1", Attempt: 1}
+	identity := "acl-upgrade-job:run-1:1"
+	if _, err := publisher.PublishLeasedResultOnce(ctx, identity, result, lease); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+		t.Fatalf("leased terminal publication succeeded before additive grant: %v", err)
+	}
+	// Ask the production updater's pure builder for the selector, then apply
+	// exactly that grant to this old-shape ACL fixture.
+	output, err := exec.Command("python3", "-c",
+		"import json,runpy,sys; m=runpy.run_path(sys.argv[1]); print(json.dumps(m['leased_terminal_grant'](sys.argv[2],sys.argv[3])))",
+		"../../deploy/enable-judge-operations.py", jobs, idempotency).Output()
+	if err != nil {
+		t.Fatalf("load deployment grant builder: %v", err)
+	}
+	var grant struct {
+		Selector string     `json:"selector"`
+		Commands [][]string `json:"commands"`
+	}
+	if err := json.Unmarshal(output, &grant); err != nil {
+		t.Fatalf("decode deployment grant builder output %q: %v", output, err)
+	}
+	if len(grant.Commands) != 2 || grant.Commands[0][0] != "EVAL" || grant.Commands[1][0] != "EVALSHA" {
+		t.Fatalf("unexpected deployment DRYRUN commands: %v", grant.Commands)
+	}
+	if err := admin.Do(ctx, "ACL", "SETUSER", "hsoj-judge", grant.Selector).Err(); err != nil {
+		t.Fatalf("apply production additive selector %q: %v", grant.Selector, err)
+	}
+	for _, command := range grant.Commands {
+		args := make([]any, len(command)+3)
+		args[0], args[1], args[2] = "ACL", "DRYRUN", "hsoj-judge"
+		for i := range command {
+			args[i+3] = command[i]
+		}
+		if err := admin.Do(ctx, args...).Err(); err != nil {
+			t.Fatalf("deployment DRYRUN %v: %v", command[0], err)
+		}
+	}
+	if _, err := publisher.PublishLeasedResultOnce(ctx, identity, result, lease); err != nil {
+		t.Fatalf("leased terminal publication (EVALSHA): %v", err)
+	}
+	if _, err := publisher.PublishLeasedResultOnce(ctx, identity, result, lease); err != nil {
+		t.Fatalf("terminal publication retry: %v", err)
+	}
+	if n, err := admin.XLen(ctx, resultStream).Result(); err != nil || n != 1 {
+		t.Fatalf("terminal publication was not exactly once: len=%d err=%v", n, err)
+	}
+	if err := worker.XAck(ctx, jobs, stream.JobGroup, message.ID).Err(); err != nil {
+		t.Fatalf("leased job ACK: %v", err)
+	}
+	if err := worker.Do(ctx, "EVAL", "return 1", 2, idempotency+":other", "other:judge:jobs").Err(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+		t.Fatalf("combined selector authorized unrelated keys: %v", err)
+	}
+	sha, err := admin.ScriptLoad(ctx, "return 1").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.Do(ctx, "EVALSHA", sha, 2, idempotency+":probe", "other:judge:jobs").Err(); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+		t.Fatalf("EVALSHA combined selector authorized unrelated keys: %v", err)
 	}
 }

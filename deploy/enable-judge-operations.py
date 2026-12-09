@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -16,18 +17,36 @@ TERMINATED = 'oj:judge:terminated'
 FROZEN = 'oj:judge:frozen-workers'
 
 
+def leased_terminal_grant(jobs, idempotency):
+    """Return the narrow selector and DRYRUN calls for leased publication."""
+    selector = f'(~{jobs} ~{idempotency}:* +eval +evalsha)'
+    keys = (idempotency + ':acl-probe', jobs)
+    return {'selector': selector, 'commands': [
+        ('EVAL', 'return 1', '2', *keys),
+        ('EVALSHA', '0123456789abcdef0123456789abcdef01234567', '2', *keys),
+    ]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true', help='add missing selectors and persist ACLs')
     parser.add_argument('--jobs-stream', default='oj:judge:jobs',
                         help='exact selected jobs stream (default: oj:judge:jobs)')
+    parser.add_argument('--result-idempotency-prefix',
+                        default=os.environ.get('JUDGE_RESULT_IDEMPOTENCY_PREFIX',
+                                               'oj:idempotency:judge-result'),
+                        help='exact Worker result idempotency prefix')
     args = parser.parse_args()
     if not args.jobs_stream or len(args.jobs_stream) > 119 or any(
             not (c.isalnum() or c in ':_-') for c in args.jobs_stream):
         raise SystemExit('Jobs stream must be a literal ACL-safe key of at most 119 characters.')
     jobs = args.jobs_stream
+    idempotency = args.result_idempotency_prefix
+    if not re.fullmatch(r'[A-Za-z0-9:_-]{1,119}', idempotency):
+        raise SystemExit('Result idempotency prefix must be a literal ACL-safe key prefix.')
     ready, payloads, sequence, admitted = (jobs + ':ready', jobs + ':payloads',
                                             jobs + ':sequence', jobs + ':admitted:*')
+    terminal_grant = leased_terminal_grant(jobs, idempotency)
 
     if os.geteuid() != 0:
         raise SystemExit('Run with sudo; this maintenance command requires root.')
@@ -104,6 +123,10 @@ def main():
             ('SISMEMBER', FROZEN, 'acl-probe'),
             ('EVAL', 'return 1', '4', jobs, ready, payloads, FROZEN),
         ]),
+        # Leased terminal publication declares both the result idempotency key
+        # and selected jobs stream. Redis requires every declared key to match
+        # one selector for EVAL/EVALSHA; script internals are granted above.
+        (JUDGE, terminal_grant['selector'], terminal_grant['commands']),
         (JUDGE, f'(~{FROZEN} +sismember)', [('SISMEMBER', FROZEN, 'acl-probe')]),
     ]
     missing = []
