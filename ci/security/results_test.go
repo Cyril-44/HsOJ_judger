@@ -107,7 +107,7 @@ func outputFixture(sourceText, answerText string) (judge.Job, *objectFixture) {
 	return job, fixture
 }
 
-func TestCompleteResultStoresLargeOutputOutsideRedisPayload(t *testing.T) {
+func TestCompleteResultKeepsLargeOutputPreviewOnlyAcrossRedis(t *testing.T) {
 	text := strings.Repeat("x", 170_000)
 	job, fixture := outputFixture(text, text)
 	artifacts := newFileArtifactFixture(t)
@@ -120,32 +120,39 @@ func TestCompleteResultStoresLargeOutputOutsideRedisPayload(t *testing.T) {
 		t.Fatalf("budget changed result identity/grade: %+v", result)
 	}
 	for _, item := range result.CaseResults {
-		if item.Verdict != judge.VerdictAccepted || item.Score != 100 || item.OutputFile == nil || item.OutputTruncated {
-			t.Fatal("artifact storage changed a case score or omitted its reference")
+		if item.Verdict != judge.VerdictAccepted || item.Score != 100 || item.OutputFile != nil || item.OutputTruncated {
+			t.Fatalf("preview-only output changed case grade or retained an output artifact: %+v", item)
+		}
+		if item.OutputPreview == nil || item.OutputPreview.Preview != strings.Repeat("x", 1024) ||
+			item.OutputPreview.Bytes != int64(len(text)) || !item.OutputPreview.Truncated {
+			t.Fatalf("incorrect output preview metadata: %+v", item.OutputPreview)
 		}
 	}
-	first, err := artifacts.Read(result.CaseResults[0].OutputFile)
-	if err != nil || string(first) != text {
-		t.Fatalf("stored first output did not round trip: %v", err)
+	artifacts.mu.Lock()
+	storedPaths := len(artifacts.paths)
+	artifacts.mu.Unlock()
+	entries, err := os.ReadDir(artifacts.root)
+	if err != nil || storedPaths != 0 || len(entries) != 0 {
+		t.Fatalf("output artifact was generated: tracked=%d files=%d err=%v", storedPaths, len(entries), err)
 	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(encoded) > 1<<20 || strings.Contains(string(encoded), `"output":`) || strings.Contains(string(encoded), `"feed":`) {
-		t.Fatalf("result retained inline bytes or exceeded metadata budget: %d bytes", len(encoded))
+	if len(encoded) > 1<<20 || strings.Contains(string(encoded), `"output":`) || strings.Contains(string(encoded), text) {
+		t.Fatalf("result retained full output or exceeded metadata budget: %d bytes", len(encoded))
 	}
 	envelope, err := stream.EncodeResult(result)
 	if err != nil {
 		t.Fatal(err)
 	}
 	parsed, err := stream.ParseResult(envelope)
-	if err != nil || parsed.CaseResults[99].OutputFile == nil {
+	if err != nil || parsed.CaseResults[99].OutputFile != nil || parsed.CaseResults[99].OutputPreview == nil {
 		t.Fatalf("large envelope failed: %v", err)
 	}
-	last, err := artifacts.Read(parsed.CaseResults[99].OutputFile)
-	if err != nil || string(last) != text {
-		t.Fatalf("last referenced output did not round trip: %v", err)
+	if parsed.CaseResults[99].OutputPreview.Preview != strings.Repeat("x", 1024) ||
+		parsed.CaseResults[99].OutputPreview.Bytes != int64(len(text)) || !parsed.CaseResults[99].OutputPreview.Truncated {
+		t.Fatalf("preview metadata did not round trip: %+v", parsed.CaseResults[99].OutputPreview)
 	}
 	client := isolatedRedis(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -164,11 +171,12 @@ func TestCompleteResultStoresLargeOutputOutsideRedisPayload(t *testing.T) {
 	if err := json.Unmarshal([]byte(messages[0].Values["payload"].(string)), &restored); err != nil {
 		t.Fatal(err)
 	}
-	if len(restored.CaseResults) != 100 || restored.CaseResults[99].OutputFile == nil {
-		t.Fatal("Redis result lost its last case artifact reference")
+	if len(restored.CaseResults) != 100 || restored.CaseResults[99].OutputFile != nil || restored.CaseResults[99].OutputPreview == nil {
+		t.Fatal("Redis result lost its last case output preview")
 	}
-	if _, err := artifacts.Read(restored.CaseResults[99].OutputFile); err != nil {
-		t.Fatalf("Redis artifact reference did not resolve: %v", err)
+	if restored.CaseResults[99].OutputPreview.Preview != strings.Repeat("x", 1024) ||
+		restored.CaseResults[99].OutputPreview.Bytes != int64(len(text)) || !restored.CaseResults[99].OutputPreview.Truncated {
+		t.Fatalf("Redis output preview metadata did not round trip: %+v", restored.CaseResults[99].OutputPreview)
 	}
 	if fixture.loads.Load() != 101 {
 		t.Fatalf("expected one source transfer and one case-private answer transfer per case; got %d", fixture.loads.Load())
