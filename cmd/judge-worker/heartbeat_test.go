@@ -42,6 +42,22 @@ func TestWorkerHeartbeatUsesEffectiveSettingsAndStableWireFields(t *testing.T) {
 	}
 }
 
+func TestWorkerIdentityIsStableAndHonorsConfiguredUUID(t *testing.T) {
+	t.Setenv("JUDGE_WORKER_ID", "")
+	first := workerIdentity()
+	if first == "" || workerIdentity() != first {
+		t.Fatalf("derived worker identity is not stable: %q", first)
+	}
+	t.Setenv("JUDGE_WORKER_ID", "11111111-2222-4333-8444-555555555555")
+	if got := workerIdentity(); got != "11111111-2222-4333-8444-555555555555" {
+		t.Fatalf("configured identity=%q", got)
+	}
+	t.Setenv("JUDGE_WORKER_ID", "not-a-uuid")
+	if got := workerIdentity(); got != "" {
+		t.Fatalf("invalid configured identity accepted: %q", got)
+	}
+}
+
 func TestCgroupV2MemoryLimitUsesTightestFiniteAncestor(t *testing.T) {
 	root := t.TempDir()
 	write := func(path, value string) {

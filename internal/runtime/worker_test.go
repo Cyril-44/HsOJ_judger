@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,6 +109,182 @@ func TestProcessAdminTerminationCancelsRunningExecution(t *testing.T) {
 	if len(publisher.results) != 1 || publisher.results[0].Message != "terminated by admin" || len(consumer.acked) != 1 {
 		t.Fatalf("results=%+v acked=%v", publisher.results, consumer.acked)
 	}
+}
+
+func TestRunFreezePausesIntakeAndResumes(t *testing.T) {
+	job := outputOnlyJob()
+	message := jobMessage(t, job)
+	consumer := &freezeTestConsumer{messages: make(chan stream.Message, 2), acked: make(chan string, 2), received: make(chan struct{}, 4)}
+	publisher := &freezeTestPublisher{results: make(chan judge.JobResult, 2)}
+	var frozen atomic.Bool
+	worker := testWorker(t, consumer, publisher)
+	worker.FreezeLookup = func(context.Context) (bool, error) { return frozen.Load(), nil }
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	frozen.Store(true)
+	go func() { done <- worker.Run(ctx) }()
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case consumer.messages <- message:
+	default:
+	}
+	select {
+	case <-consumer.received:
+		t.Fatal("worker took intake while frozen")
+	case <-time.After(100 * time.Millisecond):
+	}
+	frozen.Store(false)
+	select {
+	case <-consumer.received:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker did not resume intake")
+	}
+	select {
+	case <-consumer.acked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("resumed job was not acknowledged")
+	}
+	stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+}
+
+func TestRunFrozenPollingIsBounded(t *testing.T) {
+	consumer := &freezeTestConsumer{messages: make(chan stream.Message), acked: make(chan string), received: make(chan struct{}, 1)}
+	worker := testWorker(t, consumer, &freezeTestPublisher{results: make(chan judge.JobResult, 1)})
+	var checks atomic.Int32
+	worker.FreezeLookup = func(context.Context) (bool, error) { checks.Add(1); return true, nil }
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(ctx) }()
+	time.Sleep(1250 * time.Millisecond)
+	stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+	if got := checks.Load(); got > 3 {
+		t.Fatalf("freeze lookup spun while frozen: %d checks in 1.25s", got)
+	}
+	select {
+	case <-consumer.received:
+		t.Fatal("worker took intake while frozen")
+	default:
+	}
+}
+
+func TestRunFreezeInterruptsActiveJobWithoutResultOrAck(t *testing.T) {
+	job := outputOnlyJob()
+	message := jobMessage(t, job)
+	consumer := &freezeTestConsumer{messages: make(chan stream.Message, 2), acked: make(chan string, 2), received: make(chan struct{}, 4)}
+	publisher := &freezeTestPublisher{results: make(chan judge.JobResult, 2)}
+	var frozen atomic.Bool
+	started := make(chan struct{}, 2)
+	canceled := make(chan struct{}, 1)
+	var executions atomic.Int32
+	registry := executor.NewRegistry()
+	if err := registry.Register(freezeProbeExecutor{executions: &executions, started: started, canceled: canceled}); err != nil {
+		t.Fatal(err)
+	}
+	worker := testWorker(t, consumer, publisher)
+	worker.Service.Executors = registry
+	worker.FreezeLookup = func(context.Context) (bool, error) { return frozen.Load(), nil }
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(ctx) }()
+	consumer.messages <- message
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("job did not start")
+	}
+	frozen.Store(true)
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("freeze did not interrupt execution")
+	}
+	select {
+	case result := <-publisher.results:
+		t.Fatalf("frozen job published terminal result: %+v", result)
+	case ack := <-consumer.acked:
+		t.Fatalf("frozen job was acknowledged: %s", ack)
+	case <-time.After(100 * time.Millisecond):
+	}
+	// Simulate lease recovery returning the interrupted entry after resume.
+	frozen.Store(false)
+	consumer.messages <- message
+	select {
+	case <-consumer.acked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker did not process reclaimed job after resume")
+	}
+	stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+}
+
+type freezeTestConsumer struct {
+	messages chan stream.Message
+	acked    chan string
+	received chan struct{}
+}
+
+func (c *freezeTestConsumer) Receive(ctx context.Context) (stream.Message, error) {
+	select {
+	case <-ctx.Done():
+		return stream.Message{}, ctx.Err()
+	case message := <-c.messages:
+		c.received <- struct{}{}
+		return message, nil
+	}
+}
+func (c *freezeTestConsumer) Ack(_ context.Context, message stream.Message) error {
+	c.acked <- message.ID
+	return nil
+}
+
+type freezeTestPublisher struct{ results chan judge.JobResult }
+
+func (p *freezeTestPublisher) PublishResult(_ context.Context, messageType string, payload any) error {
+	if messageType != judge.MessageTypeJobResult {
+		return errors.New("wrong message type")
+	}
+	p.results <- payload.(judge.JobResult)
+	return nil
+}
+
+type freezeProbeExecutor struct {
+	executions        *atomic.Int32
+	started, canceled chan struct{}
+}
+
+func (freezeProbeExecutor) Kind() string { return judge.ProblemOutputOnly }
+func (e freezeProbeExecutor) Execute(ctx context.Context, request executor.Request) judge.JobResult {
+	if e.executions.Add(1) == 1 {
+		e.started <- struct{}{}
+		<-ctx.Done()
+		e.canceled <- struct{}{}
+	} else {
+		e.started <- struct{}{}
+	}
+	return (fakeExecutor{}).Execute(ctx, request)
 }
 
 type waitForCancellationExecutor struct{ started chan struct{} }

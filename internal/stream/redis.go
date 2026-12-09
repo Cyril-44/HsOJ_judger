@@ -21,12 +21,13 @@ const (
 )
 
 type RedisConsumer struct {
-	Client        *redis.Client
-	Stream        string
-	Group         string
-	Consumer      string
-	ClaimAfter    time.Duration
-	reclaimCursor string
+	Client         *redis.Client
+	Stream         string
+	Group          string
+	Consumer       string
+	FrozenWorkerID string
+	ClaimAfter     time.Duration
+	reclaimCursor  string
 }
 
 type JobLease struct {
@@ -45,20 +46,100 @@ func (c *RedisConsumer) Receive(ctx context.Context) (Message, error) {
 	if !c.configured() {
 		return Message{}, errors.New("redis consumer is not configured")
 	}
-	streams, err := c.Client.XReadGroup(ctx, &redis.XReadGroupArgs{
-		Group: c.Group, Consumer: c.Consumer,
-		Streams: []string{c.Stream, ">"}, Count: 1, Block: 5 * time.Second,
-	}).Result()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return Message{}, context.DeadlineExceeded
+	for {
+		values, err := claimRankedJobScript.Run(ctx, c.Client,
+			[]string{c.Stream, c.Stream + ":ready", c.Stream + ":payloads", "oj:judge:frozen-workers"},
+			c.Group, c.Consumer, c.FrozenWorkerID, strconv.Itoa(judge.SchemaVersion), judge.MessageTypeJob,
+		).Slice()
+		if err != nil {
+			return Message{}, err
 		}
-		return Message{}, err
+		if len(values) != 0 {
+			return rankedMessage(values)
+		}
+		timer := time.NewTimer(150 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return Message{}, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	if len(streams) == 0 || len(streams[0].Messages) == 0 {
-		return Message{}, context.DeadlineExceeded
+}
+
+// claimRankedJobScript moves the highest-ranked admission into the real
+// consumer-group stream and immediately delivers it to this consumer. All
+// operations happen in one Lua invocation so a competing worker cannot take
+// the same admission.
+var claimRankedJobScript = redis.NewScript(`
+-- Recover a transport entry if a prior invocation appended it but failed
+-- before returning the group delivery. This stream must be freshly named at
+-- deployment so it cannot contain legacy, unranked admissions.
+local pending_delivery = redis.call('XREADGROUP', 'GROUP', ARGV[1], ARGV[2],
+  'COUNT', 1, 'STREAMS', KEYS[1], '>')
+local function flatten(delivered)
+  local entry = delivered[1][2][1]
+  local fields = entry[2]
+  local out = {entry[1]}
+  local admission_id = nil
+  for i = 1, #fields, 2 do
+    if fields[i] == 'admission_id' then
+      admission_id = fields[i + 1]
+    else
+      table.insert(out, fields[i])
+      table.insert(out, fields[i + 1])
+    end
+  end
+  if admission_id then
+    redis.call('ZREM', KEYS[2], admission_id)
+    redis.call('HDEL', KEYS[3], admission_id)
+  end
+  return out
+end
+if pending_delivery and #pending_delivery > 0 and #pending_delivery[1][2] > 0 then
+  return flatten(pending_delivery)
+end
+
+-- Cap stale cleanup work per invocation so corrupt metadata cannot hold the
+-- Redis server in one long-running script.
+for _ = 1, 32 do
+  local members = redis.call('ZRANGE', KEYS[2], 0, 0)
+  if #members == 0 then return {} end
+  local job_id = members[1]
+  local raw = redis.call('HGET', KEYS[3], job_id)
+  if not raw then
+    -- A missing payload is stale queue metadata. Leave any other hash fields
+    -- alone; only the matching ready member is safe to discard.
+    redis.call('ZREM', KEYS[2], job_id)
+  else
+    if ARGV[3] ~= '' and redis.call('SISMEMBER', KEYS[4], ARGV[3]) == 1 then
+      return {}
+    end
+    local id = redis.call('XADD', KEYS[1], '*',
+      'schema_version', ARGV[4],
+      'message_type', ARGV[5],
+      'admission_id', job_id,
+      'payload', raw)
+    local delivered = redis.call('XREADGROUP', 'GROUP', ARGV[1], ARGV[2],
+      'COUNT', 1, 'STREAMS', KEYS[1], '>')
+    if not delivered or #delivered == 0 or #delivered[1][2] == 0 then
+      return redis.error_reply('ranked job was appended but not delivered')
+    end
+    return flatten(delivered)
+  end
+end
+return {}
+`)
+
+func rankedMessage(values []any) (Message, error) {
+	if len(values) < 1 {
+		return Message{}, errors.New("ranked job claim returned an empty message")
 	}
-	return redisMessage(streams[0].Messages[0]), nil
+	fields := make(map[string]any, (len(values)-1)/2)
+	for i := 1; i+1 < len(values); i += 2 {
+		fields[fmt.Sprint(values[i])] = values[i+1]
+	}
+	return redisMessage(redis.XMessage{ID: fmt.Sprint(values[0]), Values: fields}), nil
 }
 
 func (c *RedisConsumer) Ack(ctx context.Context, message Message) error {

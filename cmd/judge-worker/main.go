@@ -43,6 +43,11 @@ func main() {
 		logger.Error("cannot load .env; check file permissions and syntax")
 		os.Exit(2)
 	}
+	workerID := workerIdentity()
+	if workerID == "" {
+		logger.Error("JUDGE_WORKER_ID must be a canonical UUID")
+		os.Exit(2)
+	}
 	cpuOption := flag.String("cpus", os.Getenv("JUDGE_CPUS"), "CPU IDs/ranges, for example 2,4-7 (overrides JUDGE_CPUS)")
 	parallelOption := flag.String("parallelism", envOr("JUDGE_MAX_CONCURRENT_CASES", "1"), "parallel testcases; 1 runs sequentially")
 	flag.Parse()
@@ -167,7 +172,7 @@ func main() {
 	consumerName := envOr("JUDGE_CONSUMER", hostname()+"-"+strconv.Itoa(os.Getpid()))
 	consumer := &stream.RedisConsumer{
 		Client: client, Stream: jobStream, Group: group, Consumer: consumerName,
-		ClaimAfter: envDuration("JUDGE_CLAIM_AFTER", time.Minute),
+		ClaimAfter: envDuration("JUDGE_CLAIM_AFTER", time.Minute), FrozenWorkerID: workerID,
 	}
 	worker := runtime.Worker{
 		Consumer: consumer, TerminationLookup: (stream.TerminationLookup{Client: client}).Terminated,
@@ -180,6 +185,9 @@ func main() {
 		Service:    service, Logger: logger, Metrics: &observability.Metrics{},
 		PublishRetries: envInt("JUDGE_PUBLISH_RETRIES", 3),
 		ReclaimEvery:   envDuration("JUDGE_RECLAIM_EVERY", 30*time.Second),
+		FreezeLookup: func(checkCtx context.Context) (bool, error) {
+			return client.SIsMember(checkCtx, workerFreezeSetKey, workerID).Result()
+		},
 	}
 	logger.Info("judge worker started", "cpus", cpus, "parallel_cases", maxConcurrent, "sandbox", sandboxName,
 		"consumer", consumerName, "schema_version", judge.SchemaVersion, "max_memory_bytes", service.MaxMemoryBytes)

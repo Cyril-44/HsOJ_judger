@@ -86,8 +86,13 @@ def prepare(output, project):
              "RESULTS": streams.get("results_stream", "oj:judge:results"),
              "DEAD": worker.get("JUDGE_DEAD_STREAM", "oj:judge:dead"),
              "IDEMPOTENCY": worker.get("JUDGE_RESULT_IDEMPOTENCY_PREFIX", "oj:idempotency:judge-result")}
+    names.update({"READY": names["JOBS"] + ":ready",
+                  "PAYLOADS": names["JOBS"] + ":payloads",
+                  "SEQUENCE": names["JOBS"] + ":sequence",
+                  "ADMITTED": names["JOBS"] + ":admitted:*"})
     for key, value in names.items():
-        if not re.fullmatch(r"[A-Za-z0-9:_-]{1,128}", value):
+        allowed = r"[A-Za-z0-9:_-]{1,128}" if key != "ADMITTED" else r"[A-Za-z0-9:_-]{1,128}:\*"
+        if not re.fullmatch(allowed, value):
             raise ValueError("stream names must be literal ACL-safe keys")
         if key in ("JOBS", "RESULTS") and worker.get("JUDGE_" + key + "_STREAM", value) != value:
             raise ValueError("API and worker stream names differ")

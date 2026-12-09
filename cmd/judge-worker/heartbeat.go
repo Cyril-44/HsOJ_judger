@@ -18,6 +18,7 @@ import (
 
 const (
 	workerHeartbeatKey      = "oj:judge:workers"
+	workerFreezeSetKey      = "oj:judge:frozen-workers"
 	workerHeartbeatInterval = 10 * time.Second
 	workerHeartbeatTimeout  = 2 * time.Second
 	workerHeartbeatExpiry   = 2 * time.Minute
@@ -45,13 +46,31 @@ func newWorkerHeartbeat(consumer string, cpus []int, concurrency int, sandbox st
 		memoryLimit = judgeruntime.DefaultMaxMemoryBytes
 	}
 	return workerHeartbeat{
-		ID: uuid.NewString(), Hostname: hostname(), Consumer: consumer,
+		ID: workerIdentity(), Hostname: hostname(), Consumer: consumer,
 		CPUs: append([]int(nil), cpus...), Concurrency: concurrency,
 		LogicalCPUCount: runtime.NumCPU(), CPUModel: hostCPUModel(),
 		HostMemoryBytes: hostMemoryBytes(), WorkerMemoryLimitBytes: cgroupV2MemoryLimit("/proc/self/cgroup", "/sys/fs/cgroup"),
 		JobMemoryLimitBytes: memoryLimit,
 		Sandbox:             sandbox, StartedAt: started.UTC().Format(time.RFC3339),
 	}
+}
+
+// workerIdentity is stable across process restarts. An explicit UUID supports
+// hosts whose machine identity is not stable (for example ephemeral VMs).
+func workerIdentity() string {
+	if configured := strings.TrimSpace(os.Getenv("JUDGE_WORKER_ID")); configured != "" {
+		parsed, err := uuid.Parse(configured)
+		if err != nil || parsed.String() != strings.ToLower(configured) {
+			return "" // Invalid identity fails closed when the freeze lookup is wired.
+		}
+		return parsed.String()
+	}
+	for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+		if value, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(value)) != "" {
+			return uuid.NewSHA1(uuid.NameSpaceOID, []byte("hsoj-worker:"+strings.TrimSpace(string(value)))).String()
+		}
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("hsoj-worker:"+hostname())).String()
 }
 
 // runWorkerHeartbeat makes best-effort telemetry writes. The sorted-set score

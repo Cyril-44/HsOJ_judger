@@ -17,8 +17,10 @@ import (
 
 var ErrPublisherRequired = errors.New("result publisher is required")
 var errAdminTerminated = errors.New("terminated by admin")
+var errWorkerFrozen = errors.New("worker frozen")
 
 const terminationPollInterval = 2 * time.Second
+const freezePollInterval = time.Second
 
 type Reclaimer interface {
 	// Reclaim returns at most one message, after an intake slot is reserved.
@@ -61,6 +63,9 @@ type Worker struct {
 	// TerminationLookup checks the durable administrative termination set.
 	// It is optional for isolated tests; production wiring always supplies it.
 	TerminationLookup func(context.Context, string) (bool, error)
+	// FreezeLookup checks whether this worker identity is present in the durable
+	// worker freeze set. A lookup error pauses intake and active execution.
+	FreezeLookup func(context.Context) (bool, error)
 }
 
 func (w *Worker) Run(ctx context.Context) error {
@@ -92,18 +97,27 @@ func (w *Worker) Run(ctx context.Context) error {
 	// belong to individual cases, shared across all active submissions.
 	inflight := max(2, parallelism)
 	w.Logger.Info("case scheduler ready", "parallel_cases", parallelism, "inflight_submissions", inflight)
-	jobs := make(chan stream.Message)
+	type workItem struct {
+		message stream.Message
+		ctx     context.Context
+		cancel  context.CancelCauseFunc
+	}
+	jobs := make(chan workItem)
 	slots := make(chan struct{}, inflight)
 	var active sync.Map
+	var activeCancels sync.Map
 	var processors sync.WaitGroup
 	for range inflight {
 		processors.Add(1)
 		go func() {
 			defer processors.Done()
-			for message := range jobs {
-				if err := w.Process(ctx, message); err != nil && ctx.Err() == nil {
+			for item := range jobs {
+				message := item.message
+				if err := w.Process(item.ctx, message); err != nil && ctx.Err() == nil && !errors.Is(context.Cause(item.ctx), errWorkerFrozen) {
 					w.Logger.Error("job not acknowledged", "message_id", message.ID, "error", err)
 				}
+				item.cancel(nil)
+				activeCancels.Delete(message.ID)
 				active.Delete(message.ID)
 				<-slots
 			}
@@ -114,21 +128,66 @@ func (w *Worker) Run(ctx context.Context) error {
 	defer reclaimTimer.Stop()
 	metricsTimer := time.NewTicker(w.MetricsEvery)
 	defer metricsTimer.Stop()
+	freezeTimer := time.NewTicker(freezePollInterval)
+	defer freezeTimer.Stop()
+	frozen := false
+	freezeErrorLogged := false
+	refreshFreeze := func() bool {
+		if w.FreezeLookup == nil {
+			return false
+		}
+		checkCtx, checkCancel := context.WithTimeout(ctx, freezePollInterval)
+		isFrozen, checkErr := w.FreezeLookup(checkCtx)
+		checkCancel()
+		if checkErr != nil {
+			isFrozen = true // Fail closed: do not accept work with unknown state.
+			if !freezeErrorLogged {
+				w.Logger.Error("worker freeze status unavailable; intake paused", "error", checkErr)
+				freezeErrorLogged = true
+			}
+		} else {
+			freezeErrorLogged = false
+		}
+		if isFrozen && !frozen {
+			activeCancels.Range(func(_, value any) bool { value.(context.CancelCauseFunc)(errWorkerFrozen); return true })
+		}
+		frozen = isFrozen
+		return frozen
+	}
 	for {
+		reserved := false
+		slotChannel := slots
+		if frozen {
+			slotChannel = nil // Do not spin on an immediately available slot while frozen.
+		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-metricsTimer.C:
 			w.Logger.Info("worker metrics", "snapshot", w.Metrics.Snapshot())
 			continue
-		case slots <- struct{}{}:
+		case <-freezeTimer.C:
+			// Freeze checks are also made synchronously below, before any intake.
+		case slotChannel <- struct{}{}:
+			reserved = true
+		}
+		if w.FreezeLookup != nil {
+			if refreshFreeze() {
+				if reserved {
+					<-slots
+				}
+				continue
+			}
+		}
+		if !reserved {
+			continue
 		}
 		var message stream.Message
 		var err error
 		reclaimed := false
 		select {
 		case <-reclaimTimer.C:
-			if reclaimer, ok := w.Consumer.(Reclaimer); ok {
+			if reclaimer, ok := w.Consumer.(Reclaimer); ok && !frozen {
 				messages, e := reclaimer.Reclaim(ctx)
 				if e != nil {
 					w.Logger.Error("stream reclaim failed", "error", e)
@@ -140,7 +199,15 @@ func (w *Worker) Run(ctx context.Context) error {
 		default:
 		}
 		if !reclaimed {
-			message, err = w.Consumer.Receive(ctx)
+			receiveCtx := ctx
+			var receiveCancel context.CancelFunc
+			if w.FreezeLookup != nil {
+				receiveCtx, receiveCancel = context.WithTimeout(ctx, freezePollInterval)
+			}
+			message, err = w.Consumer.Receive(receiveCtx)
+			if receiveCancel != nil {
+				receiveCancel()
+			}
 		}
 		if err != nil {
 			<-slots
@@ -152,6 +219,12 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 			return err
 		}
+		// A freeze may be requested while Receive or Reclaim is blocked. If so,
+		// leave this delivery pending and do not dispatch it to a processor.
+		if refreshFreeze() {
+			<-slots
+			continue
+		}
 		if _, duplicate := active.LoadOrStore(message.ID, struct{}{}); duplicate {
 			<-slots
 			continue
@@ -159,12 +232,16 @@ func (w *Worker) Run(ctx context.Context) error {
 		if reclaimed {
 			w.Metrics.Reclaimed.Add(1)
 		}
+		jobCtx, jobCancel := context.WithCancelCause(ctx)
+		activeCancels.Store(message.ID, jobCancel)
 		select {
 		case <-ctx.Done():
+			jobCancel(context.Cause(ctx))
+			activeCancels.Delete(message.ID)
 			active.Delete(message.ID)
 			<-slots
 			return nil
-		case jobs <- message:
+		case jobs <- workItem{message: message, ctx: jobCtx, cancel: jobCancel}:
 		}
 	}
 }

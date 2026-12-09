@@ -35,6 +35,37 @@ sudo python3 /home/cyril/HsOJ/judger/deploy/enable-judge-operations.py
 sudo python3 /home/cyril/HsOJ/judger/deploy/enable-judge-operations.py --apply
 ```
 
+### Ranked jobs 队列的一次性切换
+
+新 API 将入队顺序写入所选 jobs 流对应的 `:ready`、`:payloads`、`:sequence` 与 `:admitted:<job UUID>` 键；Worker 原子领取后写入该流。跨角色 Lua 脚本的所有 KEYS 都放在同一 ACL selector 范围。新 Worker 还只读查询 `oj:judge:frozen-workers`。切换时用新流隔离旧格式，例如 `oj:judge:jobs:ranked`；不要删除、裁剪、确认或重建旧流。
+
+先对真实选定流预览持久 ACL 的增量。脚本会分别检查 API、Worker 和 queue-maintenance 角色；维护账户只得到所选流的元数据读取、pending 查询及 `XTRIM` 权限。其他流、其他队列命名空间、跨角色写入、`XDEL` 和 `FLUSH` 仍需被拒绝。
+
+```bash
+sudo python3 /home/cyril/HsOJ/judger/deploy/enable-judge-operations.py \
+  --jobs-stream oj:judge:jobs:ranked
+# 仅在审阅 dry-run 的 selector 和允许/拒绝结果后执行：
+sudo python3 /home/cyril/HsOJ/judger/deploy/enable-judge-operations.py \
+  --jobs-stream oj:judge:jobs:ranked --apply
+```
+
+ACL apply 只增补精确 selector 并执行 `ACL SAVE`，不写队列或数据库。queue-maintenance 的 systemd unit 及手动维护命令也要把 `--jobs-stream` 改为新流；ACL 仍只给该维护身份检查和裁剪权限，不给 API 或 Worker `XTRIM`。
+
+在维护窗口，先停止旧 API 写入服务和旧 Worker，确认两者均已停止后，用只读工具将旧 stream 的 unread、PEL entry ID、consumer/delivery 元数据，以及从每条 `payload.job_id` 解出的 UUID 输出到 root 私有文件。工具有每组上限，缺失/损坏 payload 或并发变化会中止；它不会返回 payload，也不会改变组游标或流数据。
+
+```bash
+sudo install -d -o root -g root -m 0700 /var/lib/hsoj-maintenance/ranked-cutover
+sudo sh -c 'umask 077; python3 /home/cyril/HsOJ/judger/deploy/export-legacy-job-ids.py \
+  --stream oj:judge:jobs --max-per-group 1000 \
+  > /var/lib/hsoj-maintenance/ranked-cutover/legacy-job-ids.json'
+```
+
+从导出 UUID 和数据库 outbox 的未发布记录形成待恢复 ID 的私有清单。DB owner 只对清单中确切的 `judge.outbox.id` 执行一次事务性重置 `data = data - 'publishedAt'`，且要求 `outbox.deleted_at IS NULL`、`data->>'terminatedAt' IS NULL`、`data->'job'->>'job_id' = id`。标准作业还须有 `judge.revisions` 行满足 `parent_id = outbox.data->'job'->>'submission_id'`、`data->'revision'->>'jobId' = outbox.id`、`finishedAt IS NULL`、状态为 `queued` 或 `running`；样例作业须不存在 `judge.sample_results(id = outbox.id, deleted_at IS NULL)`。只重置仍活跃且确实需要重新发布的精确 ID。不要把已标记 published 但在旧 stream unread/PEL 清单之外的 DB waiting ID 重新入队。保留旧 stream、PEL、历史结果和结果去重键原样。
+
+将 API `judge.jobs_stream` 和 Worker `JUDGE_JOBS_STREAM` 同时设为 `oj:judge:jobs:ranked`，结果流继续用原配置。先启动新 API，确认健康检查及既有 `backend-results` consumer 正常；再启动新 Worker，确认新 jobs 流只有预期的 `judge-workers` group，检查该组 lag/pending 和结果 consumer 的 lag/pending。检查旧 jobs 流长度及各组 unread/PEL 仍与切换前 inventory 一致。这样仅重新发布仍活跃的导出作业，既有已完成作业及结果不变。
+
+恢复流程只在已停止的旧写入端之后执行；本节没有在线执行数据库重置或队列切换。ACL 可先单独完成和审阅，正式切流仍需由 DB owner 使用私有 ID 清单完成上述资格核验与事务。
+
 ### 受限的 Redis 流维护
 
 `maintain-queue-streams.py` 仅检查并维护配置的 jobs/results 流（默认 `oj:judge:jobs`、`oj:judge:results`），期望组分别为 `judge-workers`、`backend-results`。默认只输出流长度、组状态和安全 MINID，不修改数据；`--apply` 才执行裁剪。脚本逐个检查流中的所有消费组，以最小 `last-delivered-id` 和所有组的最早 pending ID 作为边界；若边界及之前没有 pending 项，MINID 会推进到边界的精确后继，以便清除最后一个已确认条目。Lua 使用十进制字符串递增 Stream ID，避免 64 位 ID 精度损失；每次最多处理 1000 个条目，单次运行最多 5 秒，后续由 systemd 定时重试。pending 项和未读项始终保留，其他 Redis 键不动。输出中的 `safe_minid` 是本次 MINID 截止值；没有流或缺少期望消费组时跳过。
