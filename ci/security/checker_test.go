@@ -45,11 +45,12 @@ func TestDefaultCheckerPreservesInternalWhitespaceAndBlankLines(t *testing.T) {
 		a, b     string
 		accepted bool
 	}{
-		{"a \t\r\n\n", "a\n", true},
+		{"a \t\r\n", "a\n", true},
+		{"a \t\r\n\n", "a\n", false},
 		{"a\n\nb", "a\nb", false},
 		{"\na", "a", false},
 		{"a b", "ab", false},
-		{"\t\r\n", "", true},
+		{"\t\r\n", "", false},
 		{strings.Repeat("x", 65536) + " \t\n", strings.Repeat("x", 65536), true},
 		{"a" + strings.Repeat(" ", 65536) + "b", "ab", false},
 	} {

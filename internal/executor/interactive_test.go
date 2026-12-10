@@ -156,7 +156,7 @@ func TestInteractiveDefaultCheckerMessagesReachCaseResult(t *testing.T) {
 	b.job.Config.Interactor = &judge.FileRef{FileID: b.addFile(judge.FileInteractor, []byte(interactor))}
 	b.job.Config.Checker = &judge.CheckerConfig{Kind: judge.CheckerDefault}
 	got := runRequest(t, b.job2(), b.store)
-	if got.CaseResults[0].Verdict != judge.VerdictAccepted || got.CaseResults[0].CheckerMessage != "output and answer are identical." {
+	if got.CaseResults[0].Verdict != judge.VerdictAccepted || got.CaseResults[0].CheckerMessage != "ok output and answer are identical." {
 		t.Fatalf("accepted case did not retain default checker message: %+v", got.CaseResults[0])
 	}
 	if got.CaseResults[1].Verdict != judge.VerdictWrongAnswer || got.CaseResults[1].CheckerMessage != "wrong answer on line 1, word 1." || got.CaseResults[1].Message != "" {

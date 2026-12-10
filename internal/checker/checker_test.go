@@ -1,11 +1,16 @@
 package checker
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/cyril/HsOJ_judger/internal/sandbox"
@@ -42,30 +47,24 @@ func write(t *testing.T, path, value string) {
 	}
 }
 
-func TestDefaultCheckerIgnoresTrailing(t *testing.T) {
-	dir := t.TempDir()
-	actual := filepath.Join(dir, "actual")
-	answer := filepath.Join(dir, "answer")
-	write(t, actual, "42 \n")
-	write(t, answer, "42\n\n")
-	out := (Evaluator{Config: Config{Kind: KindDefault}}).Check(context.Background(), FileRequest{ActualPath: actual, AnswerPath: answer})
-	if !out.Accepted {
-		t.Fatalf("outcome=%+v", out)
-	}
-	write(t, actual, "43\n")
-	out = (Evaluator{Config: Config{Kind: KindDefault}}).Check(context.Background(), FileRequest{ActualPath: actual, AnswerPath: answer})
-	if out.Accepted {
-		t.Fatal("differing content was accepted")
-	}
-}
-
 func TestDefaultCheckerDiagnostics(t *testing.T) {
 	tests := []struct {
 		name, actual, answer, wantMessage string
 		wantAccepted                      bool
 	}{
-		{name: "normalized identical", actual: "alpha \t\r\n\n \t\n", answer: "alpha\n", wantAccepted: true, wantMessage: "output and answer are identical."},
-		{name: "empty after trailing whitespace", actual: " \t\r\n\n", answer: "", wantAccepted: true, wantMessage: "output and answer are identical."},
+		{name: "normalized identical", actual: "alpha \t\r\n", answer: "alpha", wantAccepted: true, wantMessage: "ok output and answer are identical."},
+		{name: "empty files", actual: "", answer: "", wantAccepted: true, wantMessage: "ok output and answer are identical."},
+		{name: "one blank line differs from empty", actual: "\n", answer: "", wantMessage: "wrong answer on line 1, word 1."},
+		{name: "final newline ignored", actual: "alpha\n", answer: "alpha", wantAccepted: true, wantMessage: "ok output and answer are identical."},
+		{name: "extra blank line significant", actual: "alpha\n\n", answer: "alpha\n", wantMessage: "wrong answer on line 2, word 1."},
+		{name: "space-only extra line significant", actual: "alpha\n \t\n", answer: "alpha\n", wantMessage: "wrong answer on line 2, word 1."},
+		{name: "leading spaces exact", actual: " alpha", answer: "alpha", wantMessage: "wrong answer on line 1, word 1."},
+		{name: "interior spaces exact", actual: "one  two", answer: "one two", wantMessage: "wrong answer on line 1, word 2."},
+		{name: "unicode nonbreaking space is significant", actual: "alpha\u00a0", answer: "alpha", wantMessage: "wrong answer on line 1, word 1."},
+		{name: "unicode em space is significant", actual: "alpha\u2003", answer: "alpha", wantMessage: "wrong answer on line 1, word 1."},
+		{name: "nul in initial block uses binary verdict", actual: "a\x00b", answer: "a\x00c", wantMessage: "wrong answer binary files differ."},
+		{name: "nul in actual initial block uses binary verdict", actual: "a\x00b", answer: "abc", wantMessage: "wrong answer binary files differ."},
+		{name: "nul in answer initial block uses binary verdict", actual: "abc", answer: "a\x00c", wantMessage: "wrong answer binary files differ."},
 		{name: "first differing token", actual: "one wrong three", answer: "one right three", wantMessage: "wrong answer on line 1, word 2."},
 		{name: "later line token", actual: "first\nx y wrong\n", answer: "first\nx y right\n", wantMessage: "wrong answer on line 2, word 3."},
 		{name: "shorter token list", actual: "one", answer: "one two", wantMessage: "wrong answer on line 1, word 2."},
@@ -76,7 +75,7 @@ func TestDefaultCheckerDiagnostics(t *testing.T) {
 		{name: "surplus blank before later output line", actual: "first\n\nextra", answer: "first\n", wantMessage: "wrong answer on line 2, word 1."},
 		{name: "internal spacing", actual: "one  two\n", answer: "one two\n", wantMessage: "wrong answer on line 1, word 2."},
 		{name: "line boundary remains significant", actual: "one\n\nthree", answer: "one\nthree", wantMessage: "wrong answer on line 2, word 1."},
-		{name: "CRLF", actual: "one\r\ntwo\r\n", answer: "one\ntwo", wantAccepted: true, wantMessage: "output and answer are identical."},
+		{name: "CRLF", actual: "one\r\ntwo\r\n", answer: "one\ntwo", wantAccepted: true, wantMessage: "ok output and answer are identical."},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -92,14 +91,104 @@ func TestDefaultCheckerDiagnostics(t *testing.T) {
 	}
 }
 
-func TestDefaultCheckerIgnoresManyTrailingBlankLines(t *testing.T) {
+// GNU diff -Z is the behavioral oracle for text mode. Keep locale explicit so
+// the result is stable across host locale configuration.
+func TestDefaultCheckerMatchesGNUdiffZ(t *testing.T) {
+	diff, err := exec.LookPath("diff")
+	if err != nil {
+		t.Skip("GNU diff unavailable")
+	}
+	version, err := exec.Command(diff, "--version").Output()
+	if err != nil || !strings.Contains(string(version), "diff (GNU diffutils)") {
+		t.Skip("GNU diff unavailable")
+	}
 	dir := t.TempDir()
 	actual, answer := filepath.Join(dir, "actual"), filepath.Join(dir, "answer")
-	write(t, actual, "first\n")
-	write(t, answer, "first\n"+strings.Repeat(" \t\r\n", 10000))
-	out := (Evaluator{Config: Config{Kind: KindDefault}}).Check(context.Background(), FileRequest{ActualPath: actual, AnswerPath: answer})
-	if !out.Accepted || out.Message != "output and answer are identical." || out.Fatal {
-		t.Fatalf("trailing blank lines were not ignored: %+v", out)
+	check := func(label string, a, e []byte) {
+		t.Helper()
+		if err := os.WriteFile(actual, a, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(answer, e, 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(diff, "-Z", actual, answer)
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+		err := cmd.Run()
+		wantEqual := err == nil
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
+			wantEqual = false
+		} else if err != nil {
+			t.Fatalf("diff oracle failed (%s): %v", label, err)
+		}
+		out := (Evaluator{Config: Config{Kind: KindDefault}}).Check(context.Background(), FileRequest{ActualPath: actual, AnswerPath: answer})
+		if out.Accepted != wantEqual {
+			t.Fatalf("%s: bytes %q vs %q: accepted=%t, GNU diff -Z equal=%t, outcome=%+v", label, a, e, out.Accepted, wantEqual, out)
+		}
+	}
+	cases := [][2][]byte{
+		{[]byte(""), []byte("")}, {[]byte("\n"), []byte("")},
+		{[]byte("x\n"), []byte("x")}, {[]byte("x\n\n"), []byte("x\n")},
+		{[]byte("x \t\r\v\f\n"), []byte("x")}, {[]byte(" x"), []byte("x")},
+		{[]byte("x\u00a0"), []byte("x")}, {[]byte("x\u2003"), []byte("x")},
+		{[]byte("a  \n"), []byte("a\n")}, {[]byte("a\n"), []byte("a  \n")},
+		{[]byte(strings.Repeat("a", 65530) + "\f\v\t\r\n"), []byte(strings.Repeat("a", 65530))},
+		{[]byte(strings.Repeat("a", 65530) + "\f\vx\n"), []byte(strings.Repeat("a", 65530) + " x\n")},
+		{[]byte(strings.Repeat("a", 65530) + "\u2003\n"), []byte(strings.Repeat("a", 65530))},
+		{[]byte(strings.Repeat("a", 65530) + "\u2003x\n"), []byte(strings.Repeat("a", 65530) + " x\n")},
+		{[]byte("a\nb"), []byte("a b")},
+		{[]byte(strings.Repeat("a", 65535) + " \tb\n"), []byte(strings.Repeat("a", 65535) + " b\n")},
+	}
+	for i, pair := range cases {
+		check(fmt.Sprintf("normative-%d", i), pair[0], pair[1])
+	}
+	rng := rand.New(rand.NewSource(0x5eed12))
+	alphabet := []string{"a", "b", " ", "\t", "\r", "\v", "\f", "\n", "\u00a0", "\u2003", "é", "�", string([]byte{0xff}), string([]byte{0xc0, 0xaf}), string([]byte{0xed, 0xa0, 0x80})}
+	for i := 0; i < 240; i++ {
+		var a, e strings.Builder
+		for j := 0; j < rng.Intn(180)+1; j++ {
+			a.WriteString(alphabet[rng.Intn(len(alphabet))])
+			e.WriteString(alphabet[rng.Intn(len(alphabet))])
+		}
+		check(fmt.Sprintf("seed-0x5eed12-sample-%d", i), []byte(a.String()), []byte(e.String()))
+	}
+}
+
+func TestDefaultCheckerNULAfterInitialBlockRemainsText(t *testing.T) {
+	dir := t.TempDir()
+	actual, answer := filepath.Join(dir, "actual"), filepath.Join(dir, "answer")
+	write(t, actual, "")
+	info, err := os.Stat(actual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockSize := int(info.Sys().(*syscall.Stat_t).Blksize)
+	if blockSize < 512 {
+		t.Fatalf("unexpected st_blksize: %d", blockSize)
+	}
+	for _, side := range []string{"actual", "answer"} {
+		t.Run("late in "+side, func(t *testing.T) {
+			left := append([]byte(strings.Repeat("x", blockSize+1)), 0, 'a')
+			right := append([]byte(strings.Repeat("x", blockSize+1)), 0, 'b')
+			if side == "actual" {
+				writeBytes(t, actual, left)
+				writeBytes(t, answer, right)
+			} else {
+				writeBytes(t, actual, right)
+				writeBytes(t, answer, left)
+			}
+			out := (Evaluator{Config: Config{Kind: KindDefault}}).Check(context.Background(), FileRequest{ActualPath: actual, AnswerPath: answer})
+			if out.Accepted || out.Fatal || out.Message != "wrong answer on line 1, word 1." {
+				t.Fatalf("late NUL was treated as binary: %+v", out)
+			}
+		})
+	}
+}
+
+func writeBytes(t *testing.T, path string, value []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, value, 0600); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -139,8 +228,41 @@ func TestDefaultCheckerReadFailureAndCancellationAreFatal(t *testing.T) {
 	}
 
 	out = (Evaluator{Config: Config{Kind: KindDefault}}).Check(context.Background(), FileRequest{ActualPath: actual, AnswerPath: filepath.Join(dir, "missing")})
-	if !out.Fatal || out.Accepted || out.Message != "read answer failed" {
+	if !out.Fatal || out.Accepted || !strings.HasPrefix(out.Message, "FAIL ") || !strings.Contains(out.Message, "read answer failed") {
 		t.Fatalf("read failure was treated as an answer verdict: %+v", out)
+	}
+}
+
+func BenchmarkDefaultCheckerManyShortLines(b *testing.B) {
+	dir := b.TempDir()
+	actual, answer, variant := filepath.Join(dir, "actual"), filepath.Join(dir, "answer"), filepath.Join(dir, "variant")
+	var base strings.Builder
+	for i := 0; i < (4<<20)/12; i++ {
+		fmt.Fprintf(&base, "%010d\n", i)
+	}
+	identical := []byte(base.String())
+	trailing := []byte(strings.ReplaceAll(base.String(), "\n", " \t\n"))
+	if err := os.WriteFile(actual, identical, 0600); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(answer, identical, 0600); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(variant, trailing, 0600); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(len(identical)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		actualPath := actual
+		if i&1 != 0 {
+			actualPath = variant
+		}
+		out := (Evaluator{Config: Config{Kind: KindDefault}}).Check(context.Background(), FileRequest{ActualPath: actualPath, AnswerPath: answer})
+		if !out.Accepted {
+			b.Fatalf("valid output rejected: %+v", out)
+		}
 	}
 }
 
@@ -153,9 +275,12 @@ func TestDefaultCheckerComparisonMemoryIsBounded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := file.Truncate(size); err != nil {
-			file.Close()
-			t.Fatal(err)
+		chunk := bytes.Repeat([]byte{'x'}, 64<<10)
+		for written := int64(0); written < size; written += int64(len(chunk)) {
+			if _, err := file.Write(chunk); err != nil {
+				file.Close()
+				t.Fatal(err)
+			}
 		}
 		if err := file.Close(); err != nil {
 			t.Fatal(err)

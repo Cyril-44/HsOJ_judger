@@ -88,7 +88,7 @@ func PointsOutcome(stdout, stderr []byte) (score int, message string, ok bool) {
 }
 
 // Config selects the evaluation mode. The zero value is the default comparer,
-// which ignores trailing whitespace on each line and trailing newlines.
+// which ignores diff-compatible trailing whitespace on each corresponding line.
 type Config struct {
 	Kind string `json:"kind,omitempty"`
 }
@@ -180,25 +180,28 @@ func openTrustedRegular(path string) (*os.File, os.FileMode, error) {
 	return f, os.FileMode(stat.Mode & 0777), nil
 }
 
-// defaultFiles compares ignoring trailing whitespace on each line and trailing
-// newlines, which is the v3 default grading policy.
+// defaultFiles applies GNU diff -Z style trailing-whitespace comparison to
+// corresponding lines, which is the v3 default grading policy.
 func defaultFiles(ctx context.Context, request FileRequest) Outcome {
 	actual, err := safefile.Open(request.ActualPath)
 	if err != nil {
-		return Outcome{Message: "read output failed", Fatal: true}
+		return Outcome{Message: "FAIL read output failed", Fatal: true}
 	}
 	defer actual.Close()
 	expected, _, err := openTrustedRegular(request.AnswerPath)
 	if err != nil {
-		return Outcome{Message: "read answer failed", Fatal: true}
+		return Outcome{Message: "FAIL read answer failed", Fatal: true}
 	}
 	defer expected.Close()
 	line, word, equal, err := compareDefault(ctx, actual, expected)
 	if err != nil {
-		return Outcome{Message: "read checker input failed", Fatal: true}
+		return Outcome{Message: "FAIL read checker input failed", Fatal: true}
 	}
 	if equal {
-		return Outcome{Accepted: true, Score: 100, Message: "output and answer are identical."}
+		return Outcome{Accepted: true, Score: 100, Message: "ok output and answer are identical."}
+	}
+	if line < 0 {
+		return Outcome{Message: "wrong answer binary files differ.", Score: 0}
 	}
 	return Outcome{Message: fmt.Sprintf("wrong answer on line %d, word %d.", line, word), Score: 0}
 }
@@ -226,9 +229,15 @@ func (e Evaluator) testlib(ctx context.Context, request FileRequest) Outcome {
 	if err != nil {
 		return Outcome{Message: "prepare checker files failed", Fatal: true}
 	}
-	err = actualFile.Chmod(0644)
+	actualInfo, statErr := actualFile.Stat()
+	var chmodErr error
+	if statErr != nil {
+		chmodErr = statErr
+	} else if actualInfo.Mode().Perm()&0004 == 0 {
+		chmodErr = actualFile.Chmod(0644)
+	}
 	closeErr := actualFile.Close()
-	if err != nil || closeErr != nil {
+	if chmodErr != nil || closeErr != nil {
 		return Outcome{Message: "prepare checker files failed", Fatal: true}
 	}
 	for _, path := range []string{request.InputPath, request.AnswerPath} {
@@ -380,82 +389,6 @@ func readBounded(path string, limit int64) []byte {
 	return data[:n]
 }
 
-func streamsEqual(left, right io.Reader) (bool, error) {
-	leftBuffer := make([]byte, 64<<10)
-	rightBuffer := make([]byte, 64<<10)
-	for {
-		n, err := io.ReadFull(left, leftBuffer)
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return false, err
-		}
-		m, rightErr := io.ReadFull(right, rightBuffer)
-		if rightErr != nil && rightErr != io.EOF && rightErr != io.ErrUnexpectedEOF {
-			return false, rightErr
-		}
-		if n != m || !bytes.Equal(leftBuffer[:n], rightBuffer[:m]) {
-			return false, nil
-		}
-		if err == io.EOF || rightErr == io.EOF {
-			return true, nil
-		}
-	}
-}
-
-// compareDefault preserves the default checker's line-oriented byte comparison
-// while reporting the first differing physical line and token ordinal.
-func compareDefault(ctx context.Context, actual, expected *os.File) (line, word int64, equal bool, err error) {
-	left, right := newExtentReader(ctx, actual), newExtentReader(ctx, expected)
-	comparator := newRangeComparator(ctx, actual, expected)
-	var surplusBlankLine int64
-	for line = 1; ; line++ {
-		a, ae, err := left.line()
-		if err != nil {
-			return 0, 0, false, err
-		}
-		b, be, err := right.line()
-		if err != nil {
-			return 0, 0, false, err
-		}
-		if ae && be {
-			return 0, 0, true, nil
-		}
-		if ae || be {
-			// A surplus empty or whitespace-only line is ignored only when it
-			// is trailing. Remember the first one until EOF confirms it is
-			// trailing; later content makes that blank line the first mismatch.
-			if ae && b.size == 0 || be && a.size == 0 {
-				if surplusBlankLine == 0 {
-					surplusBlankLine = line
-				}
-				continue
-			}
-			if surplusBlankLine != 0 {
-				return surplusBlankLine, 1, false, nil
-			}
-			return line, 1, false, nil
-		}
-		offset, same, err := comparator.firstDifference(a, b)
-		if err != nil {
-			return 0, 0, false, err
-		}
-		if !same {
-			wordA, err := comparator.wordOrdinal(actual, a, offset)
-			if err != nil {
-				return 0, 0, false, err
-			}
-			wordB, err := comparator.wordOrdinal(expected, b, offset)
-			if err != nil {
-				return 0, 0, false, err
-			}
-			word = min(wordA, wordB)
-			if word < 1 {
-				word = 1
-			}
-			return line, word, false, nil
-		}
-	}
-}
-
 type extent struct{ start, size int64 }
 type extentReader struct {
 	ctx    context.Context
@@ -465,39 +398,6 @@ type extentReader struct {
 
 func newExtentReader(ctx context.Context, file *os.File) *extentReader {
 	return &extentReader{ctx: ctx, reader: bufio.NewReaderSize(io.NewSectionReader(file, 0, 1<<63-1), 64<<10)}
-}
-func (r *extentReader) line() (extent, bool, error) {
-	result := extent{start: r.offset}
-	saw := false
-	var contentSize, trailingWhitespace int64
-	for {
-		if err := r.ctx.Err(); err != nil {
-			return result, false, err
-		}
-		data, err := r.reader.ReadSlice('\n')
-		newline := len(data) > 0 && data[len(data)-1] == '\n'
-		content := data
-		if newline {
-			content = content[:len(content)-1]
-		}
-		for _, ch := range content {
-			if ch == ' ' || ch == '\t' || ch == '\r' {
-				trailingWhitespace++
-				continue
-			}
-			contentSize += trailingWhitespace + 1
-			trailingWhitespace = 0
-		}
-		r.offset += int64(len(data))
-		saw = saw || len(data) > 0
-		if newline || err == io.EOF {
-			result.size = contentSize
-			return result, !saw, nil
-		}
-		if err != nil && err != bufio.ErrBufferFull {
-			return result, false, err
-		}
-	}
 }
 func (r *extentReader) token() (extent, bool, error) {
 	var result extent
@@ -646,9 +546,11 @@ func (c *rangeComparator) firstDifference(a, b extent) (int64, bool, error) {
 		if n != m {
 			return 0, false, io.ErrUnexpectedEOF
 		}
-		for i := 0; i < n; i++ {
-			if c.a[i] != c.b[i] {
-				return offset + int64(i), false, nil
+		if !bytes.Equal(c.a[:n], c.b[:m]) {
+			for i := 0; i < n; i++ {
+				if c.a[i] != c.b[i] {
+					return offset + int64(i), false, nil
+				}
 			}
 		}
 		offset += int64(n)

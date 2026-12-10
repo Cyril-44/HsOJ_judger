@@ -73,7 +73,7 @@ func TestTraditionalAcceptedAndWrongAnswer(t *testing.T) {
 	if previewText(got.CaseResults[0].OutputPreview) != "ok" || len(b.store.uploads) != 0 {
 		t.Fatalf("output preview/persistence: %+v", got.CaseResults[0])
 	}
-	if got.CaseResults[0].CheckerMessage != "output and answer are identical." || got.CaseResults[0].Message != "" {
+	if got.CaseResults[0].CheckerMessage != "ok output and answer are identical." || got.CaseResults[0].Message != "" {
 		t.Fatalf("accepted default checker diagnostic: %+v", got.CaseResults[0])
 	}
 	if got.CaseResults[1].CheckerMessage != "wrong answer on line 1, word 1." || got.CaseResults[1].Message != "" {
@@ -112,13 +112,23 @@ func TestTraditionalRunOnlyAndExplicitEmptyAnswer(t *testing.T) {
 	}
 }
 
-func TestTraditionalDefaultCheckerIgnoresTrailing(t *testing.T) {
-	b := newJobBuilder(judge.ProblemTraditional, "python")
-	b.source([]byte("print('42')\n"))
-	b.testCase("case-1", "", "42 \n\n")
-	got := runRequest(t, b.job2(), b.store)
-	if got.Verdict != judge.VerdictAccepted {
-		t.Fatalf("verdict=%v cases=%+v", got.Verdict, got.CaseResults)
+func TestTraditionalDefaultCheckerIgnoresLineTrailingWhitespaceButPreservesBlankLines(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer string
+		want         judge.Verdict
+	}{
+		{name: "trailing spaces", answer: "42 \n", want: judge.VerdictAccepted},
+		{name: "extra blank line", answer: "42 \n\n", want: judge.VerdictWrongAnswer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newJobBuilder(judge.ProblemTraditional, "python")
+			b.source([]byte("print('42')\n"))
+			b.testCase("case-1", "", tc.answer)
+			got := runRequest(t, b.job2(), b.store)
+			if got.Verdict != tc.want {
+				t.Fatalf("verdict=%v want=%v cases=%+v", got.Verdict, tc.want, got.CaseResults)
+			}
+		})
 	}
 }
 
