@@ -147,8 +147,11 @@ int main(int argc,char** argv){registerInteraction(argc,argv);int expected=ans.r
 		if result.Verdict != judge.VerdictAccepted || previewText(c.StderrPreview) != "user diagnostic\n" {
 			t.Fatalf("result=%+v", result)
 		}
-		if previewText(c.OutputPreview) != "42\n" || previewText(c.FeedPreview) != "42\n" {
+		if enabled && (previewText(c.OutputPreview) != "42\n" || previewText(c.FeedPreview) != "42\n") {
 			t.Fatal("recording missing")
+		}
+		if !enabled && (c.OutputPreview != nil || c.FeedPreview != nil) {
+			t.Fatal("disabled recording returned a transcript")
 		}
 		if c.OutputFile != nil || c.FeedFile != nil || len(b.store.uploads) != 0 {
 			t.Fatal("per-case transcript was persisted")

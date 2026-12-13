@@ -128,7 +128,7 @@ func runPreparedInteractiveCase(ctx context.Context, request Request, index int,
 	userStderr := filepath.Join(caseDir, "user.stderr")
 	interactorStderr := filepath.Join(caseDir, "interactor.stderr")
 	defer func() {
-		if outputCapture != nil {
+		if outputCapture != nil && outputCapture.enabled {
 			_ = outputCapture.Close()
 			if outputCapture.err != nil {
 				returned.Verdict, returned.Score, returned.Message = judge.VerdictSystemError, 0, "store artifact failed"
@@ -136,7 +136,7 @@ func runPreparedInteractiveCase(ctx context.Context, request Request, index int,
 			storeCasePreview(&returned, "output", outputCapture.path, outputCapture.bytes)
 			outputCapture.cleanup()
 		}
-		if feedCapture != nil {
+		if feedCapture != nil && feedCapture.enabled {
 			_ = feedCapture.Close()
 			if feedCapture.err != nil {
 				returned.Verdict, returned.Score, returned.Message = judge.VerdictSystemError, 0, "store artifact failed"
@@ -184,12 +184,13 @@ func runPreparedInteractiveCase(ctx context.Context, request Request, index int,
 	}
 	defer closePipes()
 
-	outputCapture, err = newStreamCaptureAt(userToJudge.writer, true, filepath.Join(caseDir, "output.stream"))
+	record := recordsInteraction(test)
+	outputCapture, err = newStreamCaptureAt(userToJudge.writer, record, filepath.Join(caseDir, "output.stream"))
 	if err != nil {
 		base.Message = "create transcript file failed"
 		return base
 	}
-	feedCapture, err = newStreamCaptureAt(judgeToUser.writer, true, filepath.Join(caseDir, "feed.stream"))
+	feedCapture, err = newStreamCaptureAt(judgeToUser.writer, record, filepath.Join(caseDir, "feed.stream"))
 	if err != nil {
 		base.Message = "create transcript file failed"
 		return base

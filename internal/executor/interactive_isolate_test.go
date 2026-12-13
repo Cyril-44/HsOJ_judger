@@ -85,8 +85,8 @@ int main(int argc,char**argv){registerTestlibCmd(argc,argv);ouf.readToken();int 
 			if fixture.want == judge.VerdictAccepted && fixture.record && (previewText(point.OutputPreview) != "PING\n" || previewText(point.FeedPreview) != "PING\n") {
 				t.Fatalf("missing interaction: %+v", point)
 			}
-			if point.OutputFile != nil || point.FeedFile != nil || point.OutputPreview == nil || point.FeedPreview == nil {
-				t.Fatalf("interactive case was not preview-only: %+v", point)
+			if point.OutputFile != nil || point.FeedFile != nil || (point.OutputPreview != nil) != fixture.record || (point.FeedPreview != nil) != fixture.record {
+				t.Fatalf("interactive transcript did not respect recording settings: %+v", point)
 			}
 		})
 	}
