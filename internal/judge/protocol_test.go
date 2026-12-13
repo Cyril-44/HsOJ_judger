@@ -230,7 +230,7 @@ func TestDecodeRejectsUnknownFields(t *testing.T) {
 	data, _ := json.Marshal(job)
 	data = append(data[:len(data)-1], []byte(`,"transfer":{"kind":"minio"}}`)...)
 	if _, err := Decode(data); err == nil {
-		t.Fatal("v2-style transfer field was not rejected")
+		t.Fatal("unknown transfer field was not rejected")
 	}
 }
 

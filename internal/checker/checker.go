@@ -181,7 +181,7 @@ func openTrustedRegular(path string) (*os.File, os.FileMode, error) {
 }
 
 // defaultFiles applies GNU diff -Z style trailing-whitespace comparison to
-// corresponding lines, which is the v3 default grading policy.
+// corresponding lines, which is the default grading policy.
 func defaultFiles(ctx context.Context, request FileRequest) Outcome {
 	actual, err := safefile.Open(request.ActualPath)
 	if err != nil {

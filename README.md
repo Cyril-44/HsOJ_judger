@@ -22,7 +22,7 @@ sudo systemctl restart hsoj-judge.service
 
 ## 快速开始
 
-运行环境：Linux（支持 openat2）、Go 1.26.11+、Redis、isolate，以及所需语言的编译器或解释器。
+运行环境：Linux（支持 openat2）、Go 1.26.12+、Redis、isolate，以及所需语言的编译器或解释器。
 
 在项目根目录执行：
 
@@ -49,11 +49,13 @@ go run ./cmd/judge-worker
 
 ## 接入与可靠性
 
-使用 **Job/Progress schema version 3** 和 **terminal Result schema version 4**，与 v2 完全不兼容（v2 的 `transfer` 块与本地路径资产引用已移除）。任务消息 `judge.job` 与进度消息 `judge.job_progress` 使用 `schema_version=3`；终态 `judge.job_result` 使用 `schema_version=4`。Redis Stream 的 `payload` 是领域对象本身，不再二次包装；完整字段见 [协议定义](api/judge-protocol.schema.json)。
+API 和 Worker 共同遵循[评测消息契约](api/judge-protocol.schema.json)。Redis Stream 通过 `message_type` 区分任务、进度、终态与任务死信。`payload` 直接携带对应的 JSON 对象。队列内部的 `admission_id` 用于恢复中断的投递。
 
-**文件传输（v3）**：所有文件以 uuid 文件表 + 对象存储指针交付——`storage = {kind:"minio", endpoint, bucket, use_ssl}`（非机密）+ `files[] = {id, kind, object_key, sha256, bytes}`；Worker 用自己的 S3 凭据（`JUDGE_S3_*` 环境变量，绝不进 job）经 GetObject 拉取并校验 sha256/bytes。所有 config/测试点引用均为 `file_id`，强校验存在性与 kind 匹配。 对象键严格等于文件 UUID，分类和版本只由后端数据库管理。
+**文件传输**　所有文件以 uuid 文件表 + 对象存储指针交付——`storage = {kind:"minio", endpoint, bucket, use_ssl}`（非机密）+ `files[] = {id, kind, object_key, sha256, bytes}`；Worker 用自己的 S3 凭据（`JUDGE_S3_*` 环境变量，绝不进 job）经 GetObject 拉取并校验 sha256/bytes。所有 config/测试点引用均为 `file_id`，强校验存在性与 kind 匹配。 对象键严格等于文件 UUID，分类和版本只由后端数据库管理。
 
-**评测产物（Result v4）**：`output_file`、`feed_file`、`stage_a_output_file`、`stderr_file`、`checker_output_file` 和顶层 `compile_file` 使用 `{id, bytes, sha256}` 引用私有 MinIO bucket；Redis 只携带有限大小的引用和元数据，不携带产物字节。对象 key 是随机 UUID，不是业务文件表 key，也没有公开 URL。对象元数据为 `hsoj-job-id`、`hsoj-run-id`、`hsoj-attempt`、`hsoj-case-id`（编译产物不带 case id）、`hsoj-kind` 和 `hsoj-sha256`；kind 为 `output`、`feed`、`stageAOutput`、`stderr`、`checkerOutput`、`compileOutput`。`JUDGE_ARTIFACT_BUCKET` 默认 `hsoj-judge-artifacts`，必须预先创建为私有 bucket，并与 `JUDGE_S3_BUCKET`（输入文件 bucket）分开；读写仍使用 Worker 固定 endpoint 和专用凭据。单个产物最多 512 MiB；编译器沙箱输出上限为 64 MiB，因此 `compile_file` 最多 64 MiB。`message` 和 `checker_message` 保留最多 4 KiB 的诊断文字，截断标志继续描述输出捕获状态。畸形消息进入死信流 `oj:judge:dead`（原始 payload 最多 64 KiB）；只有终态结果成功写入 `oj:judge:results` 后才 ACK 输入。生产评测使用 isolate 隔离进程，禁用网络并限制资源。
+**评测结果**　测试点生成的输出、交互记录、通信 A 输出、标准错误和比较器输出仅返回每项最多 1 KiB 的 UTF-8 预览、总字节数和截断状态。`message` 和 `checker_message` 各保留最多 4 KiB 诊断文字。编译日志通过 `compile_file` 引用私有 MinIO 对象，包含 UUID、字节数和 SHA-256。编译日志上限为 64 MiB。`JUDGE_ARTIFACT_BUCKET` 默认使用私有桶 `hsoj-judge-artifacts`，须与 `JUDGE_S3_BUCKET` 分开。
+
+畸形任务进入死信流 `oj:judge:dead`，原始消息最多保留 64 KiB。可识别任务在终态结果成功写入 `oj:judge:results` 后才 ACK 输入。生产评测使用 isolate 隔离进程，禁用网络并限制资源。
 
 结果按 `job_id:run_id:attempt` 幂等发布，写入结果或死信后才确认任务。发布失败的任务保留待重试，空闲任务会被自动回收。
 
@@ -85,8 +87,8 @@ C、Go、Python 3、Pascal）；工具链要求和隔离验证见 [语言支持]
 A 退出后 Worker 才启动 B。单次模式使用普通交互协议，仅运行一次。
 
 普通交互题的 `tests[].record_interaction` 默认开启。记录关闭后直接使用
-既有管道；开启时在现有转发协程中记录文本，最终产物写入私有对象存储。
-输出资源限制仍由沙箱执行；产物上传使用固定分块和超时。
+既有管道。开启时在转发协程中记录双向预览和总字节数。
+输出资源限制仍由沙箱执行。
 整次任务没有固定超时，测试点按题目/Subtask 配置限时；取消或失去租约仍终止任务。
 CE/UKE 使用 `message`；CE 的原始编译日志通过 `compile_file` 引用，不写入 checker。
 

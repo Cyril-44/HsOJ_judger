@@ -209,7 +209,7 @@ sudo python3 /home/cyril/HsOJ/judger/deploy/install-release.py --activate-stoppe
   /var/lib/hsoj-maintenance/staging/hardening-2026-10-14/release
 ```
 
-协议切换按此顺序执行：停止旧 Worker；等待旧 API 将结果流 lag 和 PEL 都处理到 0；停止旧 API；以 PostgreSQL owner 在单事务中运行 result v4 schema migration；启动新 API 并通过健康检查；最后只从已暂存 release 激活 Worker。不要删除、确认或重建待处理 jobs 与幂等键。任何步骤失败都保持 Worker 停止，人工按数据库/API 协议状态决定恢复步骤。
+变更评测消息格式时，先暂停接收新任务，等待就绪队列清空、任务流和结果流的 lag 与 pending 均归零。停止 Worker，再停止 API。启动配套的 API 并通过健康检查后，激活同一契约的 Worker，验证任务投递和结果写回后恢复接收任务。仅移除消息中的协议标记无需迁移 PostgreSQL。不要删除、确认或重建待处理任务和幂等键。出现问题时成对回滚 API 与 Worker。
 
 评测工作目录当前使用 `/var/lib/hsoj-judge/work`，它位于 2 GiB 的 `/var/lib/hsoj-judge` tmpfs；最大 8 个并发、每文件上限 512 MiB 时，临时工作区可能耗尽该 tmpfs。可将 `JUDGE_WORK_ROOT` 改为独立磁盘支持路径 `/var/lib/hsoj-judge-work`（本机 ext4 上、位于 tmpfs 挂载之外）：保持父目录 root 所有，创建子目录归 `hsoj-judge:hsoj-judge` 且模式 `0700`，再更新 `judge.env`。避免使用可能受启动清理策略影响的 `/var/tmp`。完成的作业目录由 Worker 清理；异常退出遗留的目录只能在确认 Worker 已停止后清理。`/var/lib/isolate` 仍是绑定到 `/var/lib/hsoj-judge/boxes` 的 tmpfs，保持现有 isolate 配置及权限；它不会因工作目录迁移而变成磁盘目录，隔离沙箱自身的临时文件仍受其 tmpfs 容量限制。
 

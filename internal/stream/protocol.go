@@ -6,75 +6,45 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
 )
 
 type Envelope struct {
-	SchemaVersion int             `json:"schema_version"`
-	MessageType   string          `json:"message_type"`
-	Payload       json.RawMessage `json:"payload"`
-	// Version/Type/job are intentionally omitted from v2 decoding. They are
-	// v1 fields and must not be mixed into the new stream.
+	MessageType string          `json:"message_type"`
+	Payload     json.RawMessage `json:"payload"`
+}
+
+const MaxJobMessageBytes = 16 << 20
+
+func decodeEnvelope(data []byte, want string) (json.RawMessage, error) {
+	var envelope Envelope
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&envelope); err != nil {
+		return nil, fmt.Errorf("invalid envelope: %w", err)
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return nil, errors.New("trailing envelope data")
+	}
+	if envelope.MessageType != want {
+		return nil, fmt.Errorf("unexpected message type %q, want %q", envelope.MessageType, want)
+	}
+	if len(envelope.Payload) == 0 {
+		return nil, errors.New("empty payload")
+	}
+	return envelope.Payload, nil
 }
 
 func ParseJob(message Message) (judge.Job, error) {
-	version, messageType, payload, err := parseEnvelope(message)
+	if len(message.Body) > MaxJobMessageBytes {
+		return judge.Job{}, errors.New("job envelope exceeds byte limit")
+	}
+	payload, err := decodeEnvelope(message.Body, judge.MessageTypeJob)
 	if err != nil {
-		return judge.Job{}, err
-	}
-	if version != judge.SchemaVersion {
-		return judge.Job{}, fmt.Errorf("message %q has unsupported schema_version %d", message.ID, version)
-	}
-	if messageType != judge.MessageTypeJob {
-		return judge.Job{}, fmt.Errorf("message %q has unsupported message_type %q", message.ID, messageType)
+		return judge.Job{}, fmt.Errorf("message %q: %w", message.ID, err)
 	}
 	return judge.Decode(payload)
-}
-
-func parseEnvelope(message Message) (int, string, json.RawMessage, error) {
-	if len(message.Body) > MaxJobMessageBytes {
-		return 0, "", nil, errors.New("job envelope exceeds byte limit")
-	}
-	if len(message.Body) == 0 {
-		return 0, "", nil, fmt.Errorf("message %q has empty body", message.ID)
-	}
-	var envelope Envelope
-	dec := json.NewDecoder(bytes.NewReader(message.Body))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&envelope); err != nil {
-		return 0, "", nil, fmt.Errorf("message %q has invalid envelope: %w", message.ID, err)
-	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return 0, "", nil, fmt.Errorf("message %q has trailing envelope data", message.ID)
-	}
-	if len(envelope.Payload) == 0 {
-		return 0, "", nil, fmt.Errorf("message %q has empty payload", message.ID)
-	}
-	return envelope.SchemaVersion, envelope.MessageType, envelope.Payload, nil
-}
-
-func DecodeHeader(message Message, key string) (string, bool) {
-	if value, ok := message.Headers[key]; ok {
-		return value, true
-	}
-	var envelope Envelope
-	if err := json.Unmarshal(message.Body, &envelope); err == nil {
-		switch key {
-		case "schema_version":
-			return strconv.Itoa(envelope.SchemaVersion), true
-		case "message_type":
-			return envelope.MessageType, true
-		}
-	}
-	return "", false
-}
-
-type ResultEnvelope struct {
-	SchemaVersion int             `json:"schema_version"`
-	MessageType   string          `json:"message_type"`
-	Payload       json.RawMessage `json:"payload"`
 }
 
 func EncodeResult(result judge.JobResult) ([]byte, error) {
@@ -82,28 +52,16 @@ func EncodeResult(result judge.JobResult) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(ResultEnvelope{
-		SchemaVersion: judge.ResultSchemaVersion, MessageType: judge.MessageTypeJobResult, Payload: payload,
-	})
+	return json.Marshal(Envelope{MessageType: judge.MessageTypeJobResult, Payload: payload})
 }
 
-const MaxJobMessageBytes = 16 << 20
-
 func ParseResult(data []byte) (judge.JobResult, error) {
-	var envelope Envelope
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&envelope); err != nil {
+	payload, err := decodeEnvelope(data, judge.MessageTypeJobResult)
+	if err != nil {
 		return judge.JobResult{}, err
 	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return judge.JobResult{}, errors.New("trailing result envelope data")
-	}
-	if envelope.SchemaVersion != judge.ResultSchemaVersion || envelope.MessageType != judge.MessageTypeJobResult {
-		return judge.JobResult{}, errors.New("invalid result envelope")
-	}
 	var result judge.JobResult
-	payloadDecoder := json.NewDecoder(bytes.NewReader(envelope.Payload))
+	payloadDecoder := json.NewDecoder(bytes.NewReader(payload))
 	payloadDecoder.DisallowUnknownFields()
 	if err := payloadDecoder.Decode(&result); err != nil {
 		return judge.JobResult{}, err

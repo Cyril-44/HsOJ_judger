@@ -11,10 +11,10 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const validV3Job = `{"job_id":"j1","submission_id":"s1","run_id":"r1","attempt":1,"problem_id":"p1","problem_type":"output_only","storage":{"kind":"minio","endpoint":"objects.test:9000","bucket":"hs-oj"},"files":[{"id":"11111111-0000-4000-8000-000000000001","kind":"source","object_key":"11111111-0000-4000-8000-000000000001","sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":0},{"id":"22222222-0000-4000-8000-000000000002","kind":"answer","object_key":"22222222-0000-4000-8000-000000000002","sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":0}],"sources":[{"role":"main","file_id":"11111111-0000-4000-8000-000000000001"}],"tests":[{"case_id":"t1","answer":"22222222-0000-4000-8000-000000000002"}]}`
+const validJobJSON = `{"job_id":"j1","submission_id":"s1","run_id":"r1","attempt":1,"problem_id":"p1","problem_type":"output_only","storage":{"kind":"minio","endpoint":"objects.test:9000","bucket":"hs-oj"},"files":[{"id":"11111111-0000-4000-8000-000000000001","kind":"source","object_key":"11111111-0000-4000-8000-000000000001","sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":0},{"id":"22222222-0000-4000-8000-000000000002","kind":"answer","object_key":"22222222-0000-4000-8000-000000000002","sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":0}],"sources":[{"role":"main","file_id":"11111111-0000-4000-8000-000000000001"}],"tests":[{"case_id":"t1","answer":"22222222-0000-4000-8000-000000000002"}]}`
 
-func TestParseJobV3(t *testing.T) {
-	job, err := ParseJob(Message{ID: "1", Body: []byte(`{"schema_version":3,"message_type":"judge.job","payload":` + validV3Job + `}`)})
+func TestParseJob(t *testing.T) {
+	job, err := ParseJob(Message{ID: "1", Body: []byte(`{"message_type":"judge.job","payload":` + validJobJSON + `}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +24,7 @@ func TestParseJobV3(t *testing.T) {
 }
 
 func TestProtocolRejectsAllTrailingJSONAndEmptyRedisRecords(t *testing.T) {
-	body := `{"schema_version":3,"message_type":"judge.job","payload":` + validV3Job + `}`
+	body := `{"message_type":"judge.job","payload":` + validJobJSON + `}`
 	for _, suffix := range []string{"]", "}", "{}", "null"} {
 		if _, err := ParseJob(Message{Body: []byte(body + suffix)}); err == nil {
 			t.Fatalf("accepted trailing %q", suffix)
@@ -43,10 +43,10 @@ func TestProtocolRejectsAllTrailingJSONAndEmptyRedisRecords(t *testing.T) {
 	}
 }
 
-func TestParseJobRejectsV1(t *testing.T) {
-	message := Message{Body: []byte(`{"version":"1","type":"judge","job":{"id":"j1"}}`)}
+func TestParseJobRejectsUnknownEnvelopeField(t *testing.T) {
+	message := Message{Body: []byte(`{"other":true,"message_type":"judge.job","payload":` + validJobJSON + `}`)}
 	if _, err := ParseJob(message); err == nil {
-		t.Fatal("v1 envelope was accepted")
+		t.Fatal("unknown envelope field was accepted")
 	}
 }
 
@@ -54,17 +54,16 @@ func TestRedisMessageRebuildsEnvelope(t *testing.T) {
 	message := redisMessage(redis.XMessage{
 		ID: "1-1",
 		Values: map[string]any{
-			"schema_version": "3",
-			"message_type":   "judge.job",
-			"payload":        validV3Job,
+			"message_type": "judge.job",
+			"payload":      validJobJSON,
 		},
 	})
 	job, err := ParseJob(message)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if job.JobID != "j1" || message.Headers["schema_version"] != "3" {
-		t.Fatalf("job=%+v headers=%v", job, message.Headers)
+	if job.JobID != "j1" {
+		t.Fatalf("job=%+v", job)
 	}
 }
 
@@ -83,19 +82,19 @@ func TestEncodeAndParseResultEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), `"schema_version":4`) {
-		t.Fatalf("result envelope is not version 4: %s", data)
-	}
 	var envelope map[string]any
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		t.Fatal(err)
+	}
+	if len(envelope) != 2 || envelope["message_type"] != judge.MessageTypeJobResult {
+		t.Fatalf("unexpected result envelope: %s", data)
 	}
 	casePayload := envelope["payload"].(map[string]any)["case_results"].([]any)[0].(map[string]any)
 	if casePayload["output_preview"] == nil || casePayload["output_file"] != nil {
 		t.Fatalf("result did not use the preview-only output field: %s", data)
 	}
-	if _, err := ParseResult([]byte(strings.Replace(string(data), `"schema_version":4`, `"schema_version":3`, 1))); err == nil {
-		t.Fatal("accepted a v3 terminal result")
+	if _, err := ParseResult([]byte(strings.Replace(string(data), judge.MessageTypeJobResult, judge.MessageTypeJob, 1))); err == nil {
+		t.Fatal("accepted a job envelope as a result")
 	}
 	parsed, err := ParseResult(data)
 	if err != nil {
@@ -106,7 +105,7 @@ func TestEncodeAndParseResultEnvelope(t *testing.T) {
 	}
 }
 
-func TestProtocolSchemaMatchesArtifactV4WireContract(t *testing.T) {
+func TestProtocolSchemaMatchesStreamMessages(t *testing.T) {
 	data, err := os.ReadFile("../../api/judge-protocol.schema.json")
 	if err != nil {
 		t.Fatal(err)
@@ -124,16 +123,25 @@ func TestProtocolSchemaMatchesArtifactV4WireContract(t *testing.T) {
 	if err := json.Unmarshal(data, &schema); err != nil {
 		t.Fatal(err)
 	}
-	versions := map[string]any{}
+	want := map[string]bool{judge.MessageTypeJob: true, judge.MessageTypeJobProgress: true, judge.MessageTypeJobResult: true, judge.MessageTypeDeadLetter: true}
 	for _, envelope := range schema.OneOf {
-		kind := envelope.Properties["message_type"].Const
-		versions[kind.(string)] = envelope.Properties["schema_version"].Const
+		kind, _ := envelope.Properties["message_type"].Const.(string)
+		if !want[kind] || len(envelope.Properties) != 2 {
+			t.Fatalf("unexpected protocol schema envelope: %v", envelope.Properties)
+		}
+		if _, ok := envelope.Properties["payload"]; !ok {
+			t.Fatalf("missing payload for %s", kind)
+		}
+		delete(want, kind)
 	}
-	if versions[judge.MessageTypeJob] != "3" || versions[judge.MessageTypeJobProgress] != "3" || versions[judge.MessageTypeJobResult] != "4" {
-		t.Fatalf("unexpected protocol schema versions: %v", versions)
+	if len(want) > 0 {
+		t.Fatalf("missing protocol messages: %v", want)
 	}
 	caseProps := schema.Definitions["case_result"].Properties
-	for _, legacy := range []string{"output", "feed", "stage_a_output", "stderr"} {
+	for _, legacy := range []string{"output", "feed", "stage_a_output", "stderr", "checker_output"} {
+		if _, exists := caseProps[legacy+"_preview"]; !exists {
+			t.Errorf("missing preview for %s", legacy)
+		}
 		if _, exists := caseProps[legacy]; exists {
 			t.Errorf("legacy inline result property %q remains in schema", legacy)
 		}
@@ -153,7 +161,7 @@ func TestParseJobIdentity(t *testing.T) {
 		t.Fatalf("identity=%+v", id)
 	}
 	// double-envelope shape: identity lives in the inner payload
-	id = ParseJobIdentity([]byte(`{"schema_version":3,"message_type":"judge.job","payload":{"job_id":"j2","run_id":"r2","attempt":1}}`))
+	id = ParseJobIdentity([]byte(`{"message_type":"judge.job","payload":{"job_id":"j2","run_id":"r2","attempt":1}}`))
 	if !id.Valid() || id.JobID != "j2" {
 		t.Fatalf("identity=%+v", id)
 	}
@@ -171,7 +179,7 @@ func TestParseJobIdentity(t *testing.T) {
 func TestParseJobIdentityStringPayload(t *testing.T) {
 	// redisMessage re-embeds string payloads verbatim: the inner job arrives
 	// as a JSON string, not an object.
-	body := `{"schema_version":3,"message_type":"judge.job","payload":"{\"job_id\":\"j4\",\"run_id\":\"r4\",\"attempt\":1}"}`
+	body := `{"message_type":"judge.job","payload":"{\"job_id\":\"j4\",\"run_id\":\"r4\",\"attempt\":1}"}`
 	id := ParseJobIdentity([]byte(body))
 	if !id.Valid() || id.JobID != "j4" {
 		t.Fatalf("identity=%+v", id)

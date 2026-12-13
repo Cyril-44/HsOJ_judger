@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
@@ -49,7 +48,7 @@ func (c *RedisConsumer) Receive(ctx context.Context) (Message, error) {
 	for {
 		values, err := claimRankedJobScript.Run(ctx, c.Client,
 			[]string{c.Stream, c.Stream + ":ready", c.Stream + ":payloads", "oj:judge:frozen-workers"},
-			c.Group, c.Consumer, c.FrozenWorkerID, strconv.Itoa(judge.SchemaVersion), judge.MessageTypeJob,
+			c.Group, c.Consumer, c.FrozenWorkerID, judge.MessageTypeJob,
 		).Slice()
 		if err != nil {
 			return Message{}, err
@@ -116,8 +115,7 @@ for _ = 1, 32 do
       return {}
     end
     local id = redis.call('XADD', KEYS[1], '*',
-      'schema_version', ARGV[4],
-      'message_type', ARGV[5],
+      'message_type', ARGV[4],
       'admission_id', job_id,
       'payload', raw)
     local delivered = redis.call('XREADGROUP', 'GROUP', ARGV[1], ARGV[2],
@@ -241,7 +239,7 @@ func (p RedisPublisher) PublishResult(ctx context.Context, messageType string, p
 		return errors.New("redis publisher is not configured")
 	}
 	_, err = p.Client.XAdd(ctx, &redis.XAddArgs{Stream: p.Stream, Values: map[string]any{
-		"schema_version": judge.ResultSchemaVersion, "message_type": messageType, "payload": body,
+		"message_type": messageType, "payload": body,
 	}}).Result()
 	return err
 }
@@ -250,17 +248,17 @@ var publishOnceScript = redis.NewScript(`
 if redis.call('EXISTS', KEYS[1]) == 1 then
   return ''
 end
-local id = redis.call('XADD', ARGV[1], '*', 'schema_version', ARGV[2], 'message_type', ARGV[3], 'payload', ARGV[4])
-redis.call('SET', KEYS[1], id, 'EX', ARGV[5])
+local id = redis.call('XADD', ARGV[1], '*', 'message_type', ARGV[2], 'payload', ARGV[3])
+redis.call('SET', KEYS[1], id, 'EX', ARGV[4])
 return id
 `)
 
 var publishLeasedScript = redis.NewScript(`
-local pending = redis.call('XPENDING', KEYS[2], ARGV[6], ARGV[8], ARGV[8], 1)
-if #pending ~= 1 or pending[1][2] ~= ARGV[7] then return redis.error_reply('job lease lost') end
+local pending = redis.call('XPENDING', KEYS[2], ARGV[5], ARGV[7], ARGV[7], 1)
+if #pending ~= 1 or pending[1][2] ~= ARGV[6] then return redis.error_reply('job lease lost') end
 if redis.call('EXISTS', KEYS[1]) == 1 then return '' end
-local id = redis.call('XADD', ARGV[1], '*', 'schema_version', ARGV[2], 'message_type', ARGV[3], 'payload', ARGV[4])
-redis.call('SET', KEYS[1], id, 'EX', ARGV[5])
+local id = redis.call('XADD', ARGV[1], '*', 'message_type', ARGV[2], 'payload', ARGV[3])
+redis.call('SET', KEYS[1], id, 'EX', ARGV[4])
 return id
 `)
 
@@ -291,11 +289,11 @@ func (p RedisPublisher) publishOnce(ctx context.Context, identity string, payloa
 	key := prefix + ":" + identity
 	if lease != nil {
 		return publishLeasedScript.Run(ctx, p.Client, []string{key, lease.Stream},
-			p.Stream, strconv.Itoa(judge.ResultSchemaVersion), judge.MessageTypeJobResult, body, max(1, int(ttl.Seconds())),
+			p.Stream, judge.MessageTypeJobResult, body, max(1, int(ttl.Seconds())),
 			lease.Group, lease.Consumer, lease.MessageID).Text()
 	}
 	return publishOnceScript.Run(ctx, p.Client, []string{key},
-		p.Stream, strconv.Itoa(judge.ResultSchemaVersion), judge.MessageTypeJobResult, body, max(1, int(ttl.Seconds())),
+		p.Stream, judge.MessageTypeJobResult, body, max(1, int(ttl.Seconds())),
 	).Text()
 }
 
@@ -324,43 +322,22 @@ func (p RedisDeadLetterPublisher) PublishDeadLetter(ctx context.Context, reason 
 		return err
 	}
 	_, err = p.Client.XAdd(ctx, &redis.XAddArgs{Stream: p.Stream, Values: map[string]any{
-		"schema_version": judge.SchemaVersion,
-		"message_type":   judge.MessageTypeDeadLetter,
-		"payload":        inner,
+		"message_type": judge.MessageTypeDeadLetter,
+		"payload":      inner,
 	}}).Result()
 	return err
 }
 
 func redisMessage(m redis.XMessage) Message {
-	headers := make(map[string]string, len(m.Values))
-	for key, value := range m.Values {
-		if key == "payload" {
-			continue
-		}
-		headers[key] = fmt.Sprint(value)
-	}
-	payload := m.Values["payload"]
-	if payload == nil {
-		payload = fmt.Sprint(m.Values)
-	}
-	version := headers["schema_version"]
-	if version == "" {
-		version = "0"
-	}
-	parsedVersion, err := strconv.Atoi(version)
-	if err != nil {
-		parsedVersion = 0
-	}
 	body, err := json.Marshal(Envelope{
-		SchemaVersion: parsedVersion,
-		MessageType:   headers["message_type"],
-		Payload:       json.RawMessage(payloadText(payload)),
+		MessageType: fmt.Sprint(m.Values["message_type"]),
+		Payload:     json.RawMessage(payloadText(m.Values["payload"])),
 	})
 	if err != nil {
-		// ParseJob will reject a non-JSON envelope and the Worker can dead-letter it.
-		body = []byte(fmt.Sprint(payload))
+		// Preserve the rejected input for the bounded dead-letter record.
+		body = []byte(payloadText(m.Values["payload"]))
 	}
-	return Message{ID: m.ID, Body: body, Headers: headers}
+	return Message{ID: m.ID, Body: body}
 }
 
 func payloadText(value any) string {

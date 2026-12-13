@@ -1,9 +1,8 @@
-// Package judge contains version 3 of the API/Worker wire protocol. The worker
+// Package judge defines the API/Worker wire protocol. The worker
 // treats these types as untrusted input and validates every field that is used
 // by the object storage, compiler, sandbox, or result publisher.
 //
-// v3 delivers every artifact through the job's file table plus an S3/MinIO
-// storage pointer; jobs no longer carry server-local paths of any kind.
+// Jobs identify inputs through a UUID file table and an S3/MinIO endpoint.
 package judge
 
 import (
@@ -18,20 +17,13 @@ import (
 	"unicode/utf8"
 )
 
-const SchemaVersion = 3
-const ResultSchemaVersion = 4
-
 const (
 	MessageTypeJob        = "judge.job"
 	MessageTypeJobResult  = "judge.job_result"
 	MessageTypeDeadLetter = "judge.job_dead_letter"
 )
 
-// Storage kinds. v3 ships exactly one adapter; the enum leaves room for a
-// future non-S3 backend without another protocol break.
-const (
-	StorageMinio = "minio"
-)
+const StorageMinio = "minio"
 
 // File kinds partition the file table. Every reference in the job config is
 // validated against the declared kind, so a mis-tagged entry can never be

@@ -505,7 +505,7 @@ func jobMessage(t *testing.T, job judge.Job) stream.Message {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := json.Marshal(stream.ResultEnvelope{SchemaVersion: 3, MessageType: judge.MessageTypeJob, Payload: payload})
+	body, err := json.Marshal(stream.Envelope{MessageType: judge.MessageTypeJob, Payload: payload})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -524,7 +524,7 @@ func TestMalformedIdentifiedJobIsNotAcknowledgedBeforeItsTerminalResult(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	message := stream.Message{ID: "malformed-known-identity", Body: []byte(`{"schema_version":999,"message_type":"judge.job","payload":` + string(payload) + `}`)}
+	message := stream.Message{ID: "malformed-known-identity", Body: []byte(`{"message_type":"judge.invalid","payload":` + string(payload) + `}`)}
 	consumer := &fakeConsumer{}
 	dead := &fakeDeadLetter{}
 	worker := testWorker(t, consumer, rejectingResultPublisher{})

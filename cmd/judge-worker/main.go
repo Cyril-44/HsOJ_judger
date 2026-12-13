@@ -190,7 +190,7 @@ func main() {
 		},
 	}
 	logger.Info("judge worker started", "cpus", cpus, "parallel_cases", maxConcurrent, "sandbox", sandboxName,
-		"consumer", consumerName, "schema_version", judge.SchemaVersion, "max_memory_bytes", service.MaxMemoryBytes)
+		"consumer", consumerName, "max_memory_bytes", service.MaxMemoryBytes)
 	heartbeat := newWorkerHeartbeat(consumerName, cpus, maxConcurrent, sandboxName, service, time.Now())
 	go runWorkerHeartbeat(ctx, client, heartbeat, logger)
 	if err := worker.Run(ctx); err != nil {

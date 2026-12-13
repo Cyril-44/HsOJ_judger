@@ -43,7 +43,7 @@ type FileRequest struct {
 	WorkDir    string
 	Limits     judge.Limits
 	// IncludeFiles are copied next to the staged source so quoted includes
-	// resolve (v3 config.headers). They never execute.
+	// resolve (config.headers). They never execute.
 	IncludeFiles map[string]string
 	// CacheKey overrides the cache identity. Set it when the compiled unit is
 	// more than the source file itself (headers, wrap, harness linking).

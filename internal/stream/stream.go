@@ -8,9 +8,8 @@ import (
 )
 
 type Message struct {
-	ID      string
-	Body    []byte
-	Headers map[string]string
+	ID   string
+	Body []byte
 }
 
 type Consumer interface {

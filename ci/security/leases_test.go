@@ -86,7 +86,7 @@ func TestRedisLeasePreventsReclaimAndStopsWorkerAfterOwnershipIsLost(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := client.XAdd(ctx, &redis.XAddArgs{Stream: queue, Values: map[string]any{"schema_version": 3, "message_type": judge.MessageTypeJob, "payload": string(payload)}}).Err(); err != nil {
+			if err := client.XAdd(ctx, &redis.XAddArgs{Stream: queue, Values: map[string]any{"message_type": judge.MessageTypeJob, "payload": string(payload)}}).Err(); err != nil {
 				t.Fatal(err)
 			}
 			first := &stream.RedisConsumer{Client: client, Stream: queue, Group: group, Consumer: "first", ClaimAfter: 150 * time.Millisecond}

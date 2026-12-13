@@ -134,7 +134,7 @@ func uuidOf(nonce string, content []byte) string {
 	return hexed[0:8] + "-" + hexed[8:12] + "-" + hexed[12:16] + "-" + hexed[16:20] + "-" + hexed[20:32]
 }
 
-// jobBuilder assembles a v3 job with its file table from a fake store.
+// jobBuilder assembles a job with its file table from a fake store.
 type jobBuilder struct {
 	store        *fakeStore
 	submissionID string

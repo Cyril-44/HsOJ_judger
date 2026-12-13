@@ -1,8 +1,8 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://hsoj.local/api/judge-protocol.schema.json",
-  "title": "HsOJ judge transport protocol v3 jobs/progress and v4 results",
-  "description": "Redis Stream contract between API and external judge worker. Jobs and progress use schema_version=3; terminal judge.job_result uses schema_version=4. Redis stores schema_version, message_type, and payload as fields; the payload is the domain object itself, never a nested envelope. v3 jobs reference immutable input files through a UUID file table and worker-pinned MinIO storage. Progress remains v3 and carries bounded metrics only. v4 results carry bounded diagnostic messages and private artifact references; output bytes and compiler logs are not embedded in results.",
+  "title": "HsOJ judge transport protocol",
+  "description": "The Redis Stream message_type selects the contract. The payload field holds the corresponding JSON object. Queue receipts such as admission_id are transport metadata and are stripped before decoding.",
   "definitions": {
     "safe_id": {
       "type": "string",
@@ -286,7 +286,7 @@
         "record_interaction": {
           "type": "boolean",
           "default": true,
-          "description": "Record complete bidirectional streams. False forwards directly without capture buffers/files."
+          "description": "Capture a 1 KiB preview in each direction. False forwards directly without transcript buffers or files."
         },
         "submission": {
           "$ref": "#/definitions/uuid",
@@ -504,7 +504,7 @@
     },
     "case_result": {
       "type": "object",
-      "description": "Per-test report. Large outputs are private artifact references; only bounded diagnostics remain inline.",
+      "description": "Per-test report. Generated outputs use inline previews. The API does not persist per-test output objects.",
       "additionalProperties": false,
       "required": [
         "job_id",
@@ -566,15 +566,15 @@
         },
         "output_truncated": {
           "type": "boolean",
-          "description": "Whether captured contestant output was truncated before it was stored."
+          "description": "Indicates truncation during capture, independently of preview length."
         },
         "feed_truncated": {
           "type": "boolean",
-          "description": "Whether captured interactor feed was truncated before it was stored."
+          "description": "Indicates truncation during capture, independently of preview length."
         },
         "stage_a_output_truncated": {
           "type": "boolean",
-          "description": "Whether the communication A output was truncated before it was stored."
+          "description": "Indicates truncation during capture, independently of preview length."
         },
         "stage_a_time_ms": {
           "type": "integer",
@@ -600,6 +600,28 @@
         },
         "checker_output_file": {
           "$ref": "#/definitions/artifact_ref"
+        },
+        "cpu_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sandbox": {
+          "type": "string"
+        },
+        "output_preview": {
+          "$ref": "#/definitions/case_artifact_preview"
+        },
+        "feed_preview": {
+          "$ref": "#/definitions/case_artifact_preview"
+        },
+        "stage_a_output_preview": {
+          "$ref": "#/definitions/case_artifact_preview"
+        },
+        "stderr_preview": {
+          "$ref": "#/definitions/case_artifact_preview"
+        },
+        "checker_output_preview": {
+          "$ref": "#/definitions/case_artifact_preview"
         }
       },
       "dependencies": {
@@ -610,7 +632,7 @@
     },
     "job_result": {
       "type": "object",
-      "description": "Terminal v4 result. Artifact bytes are stored in the worker-pinned private MinIO bucket and referenced by UUID, size, and SHA-256.",
+      "description": "Authoritative terminal result. The optional compile_file references a private compiler log in MinIO.",
       "additionalProperties": false,
       "required": [
         "job_id",
@@ -681,8 +703,10 @@
           "format": "date-time"
         },
         "case_results": {
-          "type": "array",
-          "minItems": 0,
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "$ref": "#/definitions/case_result"
           }
@@ -702,8 +726,88 @@
             }
           ],
           "description": "Compiler output artifact, capped at 64 MiB by the compiler sandbox."
+        },
+        "revision_no": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "compiler_version": {
+          "type": "string"
+        },
+        "isolate_version": {
+          "type": "string"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              {
+                "properties": {
+                  "verdict": {
+                    "const": "system_error"
+                  },
+                  "message": {
+                    "const": "terminated by admin"
+                  }
+                },
+                "required": [
+                  "verdict",
+                  "message"
+                ]
+              },
+              {
+                "properties": {
+                  "verdict": {
+                    "const": "uke"
+                  }
+                }
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "case_count": {
+                "type": "integer",
+                "const": 0
+              },
+              "score": {
+                "type": "number",
+                "const": 0
+              },
+              "total_time_ms": {
+                "type": "integer",
+                "const": 0
+              },
+              "peak_memory_kb": {
+                "type": "integer",
+                "const": 0
+              },
+              "case_results": {
+                "maxItems": 0
+              },
+              "message": {
+                "minLength": 1
+              }
+            },
+            "required": [
+              "message"
+            ]
+          },
+          "else": {
+            "properties": {
+              "case_count": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "case_results": {
+                "type": "array",
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
     },
     "case_progress": {
       "type": "object",
@@ -908,15 +1012,56 @@
         }
       },
       "description": "Private artifact pointer. The API resolves and authorizes downloads; this is never a public URL."
+    },
+    "case_artifact_preview": {
+      "type": "object",
+      "description": "The worker retains up to 1024 UTF-8 bytes per generated file. The byte limit is enforced in code because JSON Schema counts characters.",
+      "additionalProperties": false,
+      "required": [
+        "preview",
+        "bytes"
+      ],
+      "properties": {
+        "preview": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total captured bytes before preview truncation."
+        },
+        "truncated": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "job_dead_letter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "message_id",
+        "reason"
+      ],
+      "properties": {
+        "message_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "string",
+          "description": "Rejected message prefix, limited to 64 KiB before JSON encoding."
+        }
+      }
     }
   },
   "oneOf": [
     {
       "type": "object",
       "properties": {
-        "schema_version": {
-          "const": "3"
-        },
         "message_type": {
           "const": "judge.job"
         },
@@ -925,7 +1070,6 @@
         }
       },
       "required": [
-        "schema_version",
         "message_type",
         "payload"
       ],
@@ -934,9 +1078,22 @@
     {
       "type": "object",
       "properties": {
-        "schema_version": {
-          "const": "4"
+        "message_type": {
+          "const": "judge.job_progress"
         },
+        "payload": {
+          "$ref": "#/definitions/job_progress"
+        }
+      },
+      "required": [
+        "message_type",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
         "message_type": {
           "const": "judge.job_result"
         },
@@ -945,7 +1102,6 @@
         }
       },
       "required": [
-        "schema_version",
         "message_type",
         "payload"
       ],
@@ -953,23 +1109,19 @@
     },
     {
       "type": "object",
-      "additionalProperties": false,
+      "properties": {
+        "message_type": {
+          "const": "judge.job_dead_letter"
+        },
+        "payload": {
+          "$ref": "#/definitions/job_dead_letter"
+        }
+      },
       "required": [
-        "schema_version",
         "message_type",
         "payload"
       ],
-      "properties": {
-        "schema_version": {
-          "const": "3"
-        },
-        "message_type": {
-          "const": "judge.job_progress"
-        },
-        "payload": {
-          "$ref": "#/definitions/job_progress"
-        }
-      }
+      "additionalProperties": false
     }
   ]
 }

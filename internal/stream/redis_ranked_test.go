@@ -71,7 +71,11 @@ func TestRedisConsumerReceivesRankedAdmissions(t *testing.T) {
 		if err != nil || len(entries) != 1 {
 			t.Fatalf("read claimed stream entry: %v (entries=%d)", err, len(entries))
 		}
-		if got := entries[0].Values["payload"]; got != map[string]string{"low": `{"job_id": "low"}`, "high": `{"job_id":"high"}`}[want] {
+		fields := entries[0].Values
+		if len(fields) != 3 || fields["message_type"] != "judge.job" || fields["admission_id"] != want {
+			t.Fatalf("unexpected ranked job fields: %v", fields)
+		}
+		if got := fields["payload"]; got != map[string]string{"low": `{"job_id": "low"}`, "high": `{"job_id":"high"}`}[want] {
 			t.Fatalf("payload bytes changed for %s: %q", want, got)
 		}
 	}
@@ -85,7 +89,7 @@ func TestRedisConsumerReceivesRankedAdmissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := client.XAdd(ctx, &redis.XAddArgs{Stream: streamName, Values: map[string]any{
-		"schema_version": 3, "message_type": "judge.job", "admission_id": "orphan", "payload": `{"job_id":"orphan"}`,
+		"message_type": "judge.job", "admission_id": "orphan", "payload": `{"job_id":"orphan"}`,
 	}}).Err(); err != nil {
 		t.Fatal(err)
 	}

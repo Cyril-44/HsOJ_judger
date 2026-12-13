@@ -10,9 +10,9 @@ import (
 )
 
 var publishProgressScript = redis.NewScript(`
-local pending = redis.call('XPENDING', KEYS[1], ARGV[5], ARGV[7], ARGV[7], 1)
-if #pending ~= 1 or pending[1][2] ~= ARGV[6] then return redis.error_reply('job lease lost') end
-return redis.call('XADD', ARGV[1], '*', 'schema_version', ARGV[2], 'message_type', ARGV[3], 'payload', ARGV[4])
+local pending = redis.call('XPENDING', KEYS[1], ARGV[4], ARGV[6], ARGV[6], 1)
+if #pending ~= 1 or pending[1][2] ~= ARGV[5] then return redis.error_reply('job lease lost') end
+return redis.call('XADD', ARGV[1], '*', 'message_type', ARGV[2], 'payload', ARGV[3])
 `)
 
 func (p RedisPublisher) PublishProgress(ctx context.Context, progress judge.JobProgress) error {
@@ -33,7 +33,7 @@ func (p RedisPublisher) publishProgress(ctx context.Context, progress judge.JobP
 		return err
 	}
 	if lease != nil {
-		return publishProgressScript.Run(ctx, p.Client, []string{lease.Stream}, p.Stream, judge.SchemaVersion, judge.MessageTypeJobProgress, body, lease.Group, lease.Consumer, lease.MessageID).Err()
+		return publishProgressScript.Run(ctx, p.Client, []string{lease.Stream}, p.Stream, judge.MessageTypeJobProgress, body, lease.Group, lease.Consumer, lease.MessageID).Err()
 	}
-	return p.Client.XAdd(ctx, &redis.XAddArgs{Stream: p.Stream, Values: map[string]any{"schema_version": judge.SchemaVersion, "message_type": judge.MessageTypeJobProgress, "payload": body}}).Err()
+	return p.Client.XAdd(ctx, &redis.XAddArgs{Stream: p.Stream, Values: map[string]any{"message_type": judge.MessageTypeJobProgress, "payload": body}}).Err()
 }

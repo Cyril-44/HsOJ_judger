@@ -94,7 +94,7 @@ def verify(release_path="/opt/hsoj-judge/current"):
     installed = dotenv("/etc/hsoj/judge.env")
     destination = Path("/var/lib/hsoj-maintenance/hardening-2026-10-14") / ("verification-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8])
     destination.mkdir(mode=0o700)
-    objects, artifact_objects, expected, results, modes, result_versions = {}, {}, {}, {}, {}, {}
+    objects, artifact_objects, expected, results, modes = {}, {}, {}, {}, {}
     os.umask(0o077)
 
     class Objects(BaseHTTPRequestHandler):
@@ -160,7 +160,9 @@ def verify(release_path="/opt/hsoj-judge/current"):
             digest = hashlib.sha256(password.encode()).hexdigest()
             acl = (PROJECT / "deploy/redis-users.acl.in").read_text()
             for key, value in dict(ADMIN_HASH=digest, API_HASH=digest, JUDGE_HASH=digest,
-                                   JOBS="oj:judge:jobs", RESULTS="oj:judge:results", DEAD="oj:judge:dead",
+                                   JOBS="oj:judge:jobs", READY="oj:judge:jobs:ready", PAYLOADS="oj:judge:jobs:payloads",
+                                   SEQUENCE="oj:judge:jobs:sequence", ADMITTED="oj:judge:jobs:admitted:*",
+                                   RESULTS="oj:judge:results", DEAD="oj:judge:dead",
                                    IDEMPOTENCY="oj:idempotency:judge-result").items():
                 acl = acl.replace("@" + key + "@", value)
             acl_path = root / "users.acl"
@@ -283,12 +285,14 @@ int main(int argc, char** argv) {
                     key, data = str(uuid.uuid4()), content.encode()
                     objects[key] = data
                     files.append(dict(id=key, object_key=key, kind=kind, bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
-                identity = "installed-check-" + str(index)
+                identity = str(uuid.uuid4())
                 expected[identity] = verdict
                 modes[identity] = mode
                 expected_label = language + ("/" + version if version else "")
                 print("queued", identity, expected_label, verdict, flush=True)
-                job = dict(job_id=identity, run_id=identity, attempt=1, problem_type="traditional", language=language, language_version=version,
+                job = dict(job_id=identity, run_id=str(uuid.uuid4()), submission_id=str(uuid.uuid4()),
+                           problem_id=str(uuid.uuid4()), attempt=1, problem_type="traditional",
+                           language=language, language_version=version,
                            storage=dict(kind="minio", endpoint=endpoint, bucket="fixture"), files=files,
                            sources=[dict(role="main", file_id=files[0]["id"])],
                            tests=[dict(case_id="sum", input=files[1]["id"], answer=files[2]["id"])],
@@ -313,18 +317,20 @@ int main(int argc, char** argv) {
                     job.update(problem_type="interactive")
                     job["config"]["interactor"] = dict(file_id=key)
                     job["tests"][0]["record_interaction"] = mode != "interactive-no-record"
-                redis("hsoj-api", "XADD", "oj:judge:jobs", "*", "schema_version", "3", "message_type", "judge.job", "payload", json.dumps(job))
+                redis("hsoj-api", "HSET", "oj:judge:jobs:payloads", identity, json.dumps(job))
+                redis("hsoj-api", "ZADD", "oj:judge:jobs:ready", str(index), identity)
             deadline = time.monotonic() + 300
             while len(results) != len(expected):
                 if worker.poll() is not None:
                     raise RuntimeError("Installed fixture worker stopped; see private verification logs")
                 for _, fields in redis("hsoj-admin", "XRANGE", "oj:judge:results", "-", "+"):
                     envelope = dict(zip(fields[::2], fields[1::2]))
-                    if envelope.get("message_type") != "judge.job_result":
+                    if set(envelope) != {"message_type", "payload"}:
+                        raise RuntimeError("Unexpected judge stream fields")
+                    if envelope["message_type"] != "judge.job_result":
                         continue
                     item = json.loads(envelope["payload"])
                     results[item["job_id"]] = item
-                    result_versions[item["job_id"]] = envelope.get("schema_version")
                 if time.monotonic() > deadline:
                     raise RuntimeError("Timed out waiting for fixture results")
                 time.sleep(0.05)
@@ -339,12 +345,13 @@ int main(int argc, char** argv) {
                 if actual != verdict:
                     raise RuntimeError("Unexpected fixture verdict: " + identity + " expected=" + verdict + " actual=" + actual)
                 item = results[identity]
-                if result_versions.get(identity) != "4":
-                    raise RuntimeError("Terminal result used a schema version other than 4")
-                for case in item.get("case_results", []):
-                    for legacy in ("output", "feed", "stage_a_output", "stderr"):
-                        if legacy in case:
-                            raise RuntimeError("Terminal result embedded legacy artifact bytes: " + legacy)
+                for case in item["case_results"] or []:
+                    for kind in ("output", "feed", "stage_a_output", "stderr", "checker_output"):
+                        if kind in case or kind + "_file" in case:
+                            raise RuntimeError("Unexpected full output in terminal result: " + kind)
+                        sample = case.get(kind + "_preview")
+                        if sample is not None and (len(sample["preview"].encode()) > 1024 or sample["bytes"] < 0):
+                            raise RuntimeError("Malformed case preview: " + kind)
                 if "compile_error" in item:
                     raise RuntimeError("Terminal result embedded inline compiler diagnostics")
                 if verdict == "compile_error":
@@ -356,19 +363,16 @@ int main(int argc, char** argv) {
                         raise RuntimeError("Compiler artifact metadata did not match its stored bytes")
                 mode = modes[identity]
                 if mode == "ide-run-only":
-                    ref = item["case_results"][0].get("output_file")
-                    if not ref or artifact_objects.get(ref["id"]) != b"3\n":
-                        raise RuntimeError("Run-only output artifact was not retained")
+                    if item["case_results"][0].get("output_preview") != {"preview": "3\n", "bytes": 2}:
+                        raise RuntimeError("Missing run-only output preview")
                 if mode.startswith("interactive"):
                     case = item["case_results"][0]
-                    if mode == "interactive-no-record":
-                        if case.get("output_file") or case.get("feed_file"):
-                            raise RuntimeError("Disabled interaction recording retained content")
-                    elif verdict == "accepted":
-                        for name in ("output_file", "feed_file"):
-                            ref = case.get(name)
-                            if not ref or artifact_objects.get(ref["id"]) != b"PING\n":
-                                raise RuntimeError("Interaction output/feed artifacts were not captured")
+                    for name in ("output_preview", "feed_preview"):
+                        if mode == "interactive-no-record":
+                            if name in case:
+                                raise RuntimeError("Disabled interaction recording retained content")
+                        elif verdict == "accepted" and case.get(name) != {"preview": "PING\n", "bytes": 5}:
+                            raise RuntimeError("Missing interaction preview: " + name)
             print("Installed worker: " + str(len(fixtures)) + " real-isolate verdicts, role-limited Redis delivery and job acknowledgement verified")
     finally:
         server.shutdown()

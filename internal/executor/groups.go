@@ -7,7 +7,7 @@ import (
 	"github.com/cyril/HsOJ_judger/internal/judge"
 )
 
-// caseGroup collects the tests of one protocol-v3 subtask. The tests array
+// caseGroup collects the tests of one subtask. The tests array
 // preserves case numbering and groups determine the fair enqueue order.
 type caseGroup struct {
 	min     bool
