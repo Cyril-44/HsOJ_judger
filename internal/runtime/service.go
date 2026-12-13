@@ -16,22 +16,23 @@ import (
 )
 
 type JudgeService struct {
-	Pool           *scheduler.Pool
-	Executors      *executor.Registry
-	Compiler       compiler.FileService
-	Objects        object.Registry
-	ObjectCache    *object.Cache
-	Artifacts      object.ArtifactStore
-	Runner         sandbox.Runner
-	GroupRunner    sandbox.GroupRunner
-	Allocator      *scheduler.CPUAllocator
-	WorkRoot       string
-	MaxConcurrent  int
-	Progress       func(judge.JobProgress)
-	TestlibDir     string
-	TestlibSHA     string
-	MaxFileBytes   int64
-	MaxMemoryBytes int64
+	Pool                   *scheduler.Pool
+	Executors              *executor.Registry
+	Compiler               compiler.FileService
+	Objects                object.Registry
+	ObjectCache            *object.Cache
+	Artifacts              object.ArtifactStore
+	Runner                 sandbox.Runner
+	GroupRunner            sandbox.GroupRunner
+	Allocator              *scheduler.CPUAllocator
+	WorkRoot               string
+	MaxConcurrent          int
+	Progress               func(judge.JobProgress)
+	TestlibDir             string
+	TestlibSHA             string
+	MaxFileBytes           int64
+	MaxMemoryBytes         int64
+	TotalMemoryBudgetBytes int64
 }
 
 func (s JudgeService) Judge(ctx context.Context, job judge.Job) (result judge.JobResult) {

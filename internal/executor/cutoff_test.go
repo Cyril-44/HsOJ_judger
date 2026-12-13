@@ -15,7 +15,7 @@ func TestCutoffRechecksCasesWaitingForAnExecutionSlot(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		// Three consumers can claim tasks, but only two can reserve a sandbox.
-		pool := scheduler.NewPool(ctx, 3, 2)
+		pool := scheduler.NewPool(ctx, 3, 2, 8<<30)
 		defer pool.Close()
 		job := judge.Job{JobID: "job", RunID: "run", Attempt: 1}
 		release := make([]chan struct{}, 5)

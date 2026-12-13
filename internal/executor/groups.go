@@ -2,9 +2,11 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
+	"github.com/cyril/HsOJ_judger/internal/scheduler"
 )
 
 // caseGroup collects the tests of one subtask. The tests array
@@ -39,6 +41,19 @@ func caseLimits(job judge.Job, test judge.TestCase) judge.Limits {
 		return *test.Limits
 	}
 	return job.Limits
+}
+
+// A and B in communication problems run in sequence. Only the interactor
+// overlaps the contestant. A special checker runs after the contestant.
+func caseMemory(job judge.Job, test judge.TestCase) int64 {
+	memory := caseLimits(job, test).Memory()
+	if job.ProblemType == judge.ProblemInteractive || job.ProblemType == judge.ProblemCommunication {
+		return memory + interactorLimits(job, test).MemoryBytes
+	}
+	if !job.RunOnly && job.Config.Checker != nil && job.Config.Checker.Kind == judge.CheckerTestlib {
+		return max(memory, 256<<20)
+	}
+	return memory
 }
 
 // caseOrder interleaves subtasks so a large first group cannot hide all others.
@@ -153,8 +168,11 @@ func runPreparedCases[P any](
 					}
 				}
 				if request.Pool != nil {
-					if err := request.Pool.Do(ctx, participants, execute); err != nil {
+					if err := request.Pool.Do(ctx, participants, caseMemory(job, test), execute); err != nil {
 						result.Message = "case execution failed"
+						if errors.Is(err, scheduler.ErrMemoryBudget) {
+							result.Message = err.Error()
+						}
 					}
 				} else {
 					func() {

@@ -69,6 +69,11 @@ func main() {
 		logger.Error("parallelism must be between 1 and the number of configured CPUs")
 		os.Exit(2)
 	}
+	resources, err := readResourceLimits()
+	if err != nil {
+		logger.Error("invalid worker resource limits", "error", err)
+		os.Exit(2)
+	}
 	redisURL := envOr("REDIS_URL", "")
 	if redisURL == "" {
 		logger.Error("REDIS_URL is required; refusing to start without Redis Streams")
@@ -123,16 +128,16 @@ func main() {
 	}
 	objectCache, err := object.NewCache(
 		objectCacheRoot,
-		int64(envInt("JUDGE_OBJECT_CACHE_MAX_BYTES", int(object.DefaultCacheMaxBytes))),
-		envInt("JUDGE_OBJECT_CACHE_MAX_ITEMS", object.DefaultCacheMaxItems),
+		resources.objectBytes,
+		int(resources.objectItems),
 	)
 	if err != nil {
 		logger.Error("configure object micro-cache failed", "error", err)
 		os.Exit(1)
 	}
 	if err := compiler.PruneCache(cacheRoot,
-		int64(envInt("JUDGE_COMPILE_CACHE_MAX_BYTES", 256<<20)),
-		envInt("JUDGE_COMPILE_CACHE_MAX_ITEMS", 4096),
+		resources.compileBytes,
+		int(resources.compileItems),
 	); err != nil {
 		logger.Error("prune compile cache failed", "error", err)
 		os.Exit(1)
@@ -140,8 +145,8 @@ func main() {
 	compilerService := compiler.FileService{
 		Runner: runner, CacheRoot: cacheRoot, Languages: definitions,
 		ToolchainTag:  envOr("JUDGE_TOOLCHAIN_TAG", defaultToolchainTag()),
-		CacheMaxBytes: int64(envInt("JUDGE_COMPILE_CACHE_MAX_BYTES", 256<<20)),
-		CacheMaxItems: envInt("JUDGE_COMPILE_CACHE_MAX_ITEMS", 4096),
+		CacheMaxBytes: resources.compileBytes,
+		CacheMaxItems: int(resources.compileItems),
 	}
 	minioLoader, err := configureStorage()
 	if err != nil {
@@ -166,8 +171,9 @@ func main() {
 		Runner:      runner, GroupRunner: groupRunner, Allocator: scheduler.NewCPUAllocator(cpus),
 		WorkRoot: workRoot, MaxConcurrent: maxConcurrent,
 		TestlibDir: testlibDir, TestlibSHA: testlibSHA,
-		MaxFileBytes:   int64(envInt("JUDGE_MAX_FILE_BYTES", 1<<30)),
-		MaxMemoryBytes: int64(envInt("JUDGE_MAX_MEMORY_BYTES", int(runtime.DefaultMaxMemoryBytes))),
+		MaxFileBytes:           resources.fileBytes,
+		MaxMemoryBytes:         resources.memoryBytes,
+		TotalMemoryBudgetBytes: resources.totalMemory,
 	}
 	consumerName := envOr("JUDGE_CONSUMER", hostname()+"-"+strconv.Itoa(os.Getpid()))
 	consumer := &stream.RedisConsumer{
@@ -190,7 +196,8 @@ func main() {
 		},
 	}
 	logger.Info("judge worker started", "cpus", cpus, "parallel_cases", maxConcurrent, "sandbox", sandboxName,
-		"consumer", consumerName, "max_memory_bytes", service.MaxMemoryBytes)
+		"consumer", consumerName, "max_memory_bytes", service.MaxMemoryBytes,
+		"total_memory_budget_bytes", service.TotalMemoryBudgetBytes, "object_cache_max_bytes", objectCache.MaxBytes(), "object_cache_max_items", objectCache.MaxItems())
 	heartbeat := newWorkerHeartbeat(consumerName, cpus, maxConcurrent, sandboxName, service, time.Now())
 	go runWorkerHeartbeat(ctx, client, heartbeat, logger)
 	if err := worker.Run(ctx); err != nil {
@@ -280,6 +287,9 @@ func configureSandbox(logger observability.Logger) (sandbox.Runner, sandbox.Grou
 			return nil, nil, "", errors.New("JUDGE_ISOLATE_BOX_BASE must be between 0 and 983")
 		}
 		runner := sandbox.NewIsolateRunner(binary, boxBase)
+		if runner.Taskset == "" {
+			return nil, nil, "", errors.New("taskset is required for CPU affinity")
+		}
 		return runner, sandbox.NewGroupRunner(runner), runner.Name(), nil
 	case "local":
 		if envOr("JUDGE_ALLOW_INSECURE_SANDBOX", "") != "1" {
@@ -399,6 +409,39 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+type resourceLimits struct {
+	objectBytes, objectItems, compileBytes, compileItems int64
+	fileBytes, memoryBytes, totalMemory                  int64
+}
+
+func readResourceLimits() (resourceLimits, error) {
+	r := resourceLimits{
+		objectBytes: object.DefaultCacheMaxBytes, objectItems: object.DefaultCacheMaxItems,
+		compileBytes: 256 << 20, compileItems: 4096, fileBytes: 1 << 30,
+		memoryBytes: runtime.DefaultMaxMemoryBytes, totalMemory: scheduler.DefaultMemoryBudget,
+	}
+	for key, dest := range map[string]*int64{
+		"JUDGE_OBJECT_CACHE_MAX_BYTES": &r.objectBytes, "JUDGE_OBJECT_CACHE_MAX_ITEMS": &r.objectItems,
+		"JUDGE_COMPILE_CACHE_MAX_BYTES": &r.compileBytes, "JUDGE_COMPILE_CACHE_MAX_ITEMS": &r.compileItems,
+		"JUDGE_MAX_FILE_BYTES": &r.fileBytes, "JUDGE_MAX_MEMORY_BYTES": &r.memoryBytes,
+		"JUDGE_TOTAL_MEMORY_BUDGET_BYTES": &r.totalMemory,
+	} {
+		raw, ok := os.LookupEnv(key)
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil || n <= 0 || int64(int(n)) != n {
+			return resourceLimits{}, fmt.Errorf("%s must be a positive integer", key)
+		}
+		*dest = n
+	}
+	if r.memoryBytes > r.totalMemory {
+		return resourceLimits{}, errors.New("JUDGE_MAX_MEMORY_BYTES exceeds JUDGE_TOTAL_MEMORY_BUDGET_BYTES")
+	}
+	return r, nil
 }
 
 func envDuration(key string, fallback time.Duration) time.Duration {

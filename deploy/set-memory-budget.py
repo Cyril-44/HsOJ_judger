@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -16,6 +17,15 @@ SETTING = re.compile(rb"(?m)^[ \t]*(?:export[ \t]+)?JUDGE_MAX_MEMORY_BYTES[ \t]*
 
 
 def updated_environment(original, budget):
+    totals = re.findall(rb"(?m)^[ \t]*(?:export[ \t]+)?JUDGE_TOTAL_MEMORY_BUDGET_BYTES[ \t]*=(.*)$", original)
+    total = 8 << 30
+    if totals:
+        words = shlex.split(totals[-1].decode(), comments=True)
+        if len(words) != 1 or not words[0].isdecimal():
+            raise ValueError("Invalid JUDGE_TOTAL_MEMORY_BUDGET_BYTES")
+        total = int(words[0])
+    if budget > total:
+        raise ValueError("Increase JUDGE_TOTAL_MEMORY_BUDGET_BYTES before raising the per-sandbox limit")
     setting = b"JUDGE_MAX_MEMORY_BYTES=" + str(budget).encode()
     if SETTING.search(original):
         return SETTING.sub(setting, original)

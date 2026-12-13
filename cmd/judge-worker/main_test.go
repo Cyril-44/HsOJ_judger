@@ -118,3 +118,19 @@ func TestExplicitCPUSelectionAndParallelism(t *testing.T) {
 		}
 	}
 }
+
+func TestResourceLimits(t *testing.T) {
+	t.Setenv("JUDGE_MAX_MEMORY_BYTES", "6442450944")
+	t.Setenv("JUDGE_TOTAL_MEMORY_BUDGET_BYTES", "8589934592")
+	t.Setenv("JUDGE_OBJECT_CACHE_MAX_BYTES", "4294967296")
+	r, err := readResourceLimits()
+	if err != nil || r.objectBytes != 4<<30 || r.totalMemory != 8<<30 || r.memoryBytes != 6<<30 {
+		t.Fatalf("limits=%+v err=%v", r, err)
+	}
+	for _, bad := range []string{"", "0", "-5", "invalid", "4294967296", "9223372036854775808"} {
+		t.Setenv("JUDGE_TOTAL_MEMORY_BUDGET_BYTES", bad)
+		if _, err := readResourceLimits(); err == nil {
+			t.Fatalf("accepted invalid memory budget %q", bad)
+		}
+	}
+}

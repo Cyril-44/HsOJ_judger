@@ -5,11 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
 )
@@ -163,4 +166,91 @@ func TestCacheEvictsUnpinnedLRUAndProtectsPinnedAndOversizedBlobs(t *testing.T) 
 	rel3()
 	rel1()
 	_ = p3
+}
+
+func TestClampCacheBytesRespectsFilesystemHeadroom(t *testing.T) {
+	cases := []struct {
+		name      string
+		requested int64
+		fsTotal   int64
+		want      int64
+	}{
+		{name: "6 GiB tmpfs allows full 4 GiB cache", requested: DefaultCacheMaxBytes, fsTotal: 6 << 30, want: 4 << 30},
+		{name: "2 GiB legacy tmpfs clamps safely to 1 GiB", requested: DefaultCacheMaxBytes, fsTotal: 2 << 30, want: 1 << 30},
+		{name: "512 MiB tiny tmpfs leaves half free", requested: DefaultCacheMaxBytes, fsTotal: 512 << 20, want: 256 << 20},
+		{name: "small explicit request stays untouched", requested: 90, fsTotal: 6 << 30, want: 90},
+	}
+	for _, tc := range cases {
+		if got := clampCacheBytes(tc.requested, tc.fsTotal); got != tc.want {
+			t.Errorf("%s: clampCacheBytes(%d, %d) = %d, want %d", tc.name, tc.requested, tc.fsTotal, got, tc.want)
+		}
+	}
+}
+
+func TestCacheChargesBeforeDownloadAndReleasesPendingReservations(t *testing.T) {
+	gate := make(chan struct{})
+	loader := &countingLoader{gate: gate}
+	entry := loader.put("00000000-0000-4000-8000-000000000021", bytes.Repeat([]byte("a"), 64))
+	reg := NewRegistry(loader)
+	cache, err := NewCache(filepath.Join(t.TempDir(), "objects"), 80, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, _, err := cache.Acquire(ctx, reg, storage(), entry); done <- err }()
+	for loader.loads.Load() == 0 {
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cache.mu.Lock()
+	if cache.pendingBytes != 64 || cache.totalBytes != 64 || cache.pendingItems != 1 {
+		t.Error("download was not reserved")
+	}
+	cache.mu.Unlock()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if cache.pendingBytes != 0 || cache.totalBytes != 0 || cache.pendingItems != 0 || len(cache.inflight) != 0 {
+		t.Fatal("cancel leaked reservation")
+	}
+	close(gate)
+	cache.freeReserve = math.MaxInt64
+	if _, _, err := cache.Acquire(context.Background(), reg, storage(), entry); err == nil || cache.totalBytes != 0 || loader.loads.Load() != 1 {
+		t.Fatal("disk headroom check failed")
+	}
+}
+
+func TestTemporaryCacheEntryIsSharedAndBounded(t *testing.T) {
+	loader := &countingLoader{}
+	entry := loader.put("00000000-0000-4000-8000-000000000022", bytes.Repeat([]byte("a"), 128))
+	reg := NewRegistry(loader)
+	c, err := NewCache(filepath.Join(t.TempDir(), "objects"), 64, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, release, err := c.Acquire(context.Background(), reg, storage(), entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, release2, err := c.Acquire(context.Background(), reg, storage(), entry)
+	if err != nil || second != first || loader.loads.Load() != 1 || c.temporaryBytes != 128 {
+		t.Fatal("ephemeral file wasn't shared", err)
+	}
+	release()
+	if _, err := os.Stat(first); err != nil {
+		t.Fatal(err)
+	}
+	entry.Bytes = maxTemporaryBytes
+	if _, _, err := c.Acquire(context.Background(), reg, storage(), entry); err == nil || loader.loads.Load() != 1 {
+		t.Fatal("temporary capacity exceeded")
+	}
+	release2()
+	if _, err := os.Stat(first); !os.IsNotExist(err) || c.temporaryBytes != 0 {
+		t.Fatal("temporary data leaked")
+	}
 }

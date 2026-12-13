@@ -1,5 +1,5 @@
 [Unit]
-Description=Bounded HsOJ temporary files (work, compile cache, isolate boxes)
+Description=Bounded HsOJ temporary files (compile cache, isolate boxes)
 Before=hsoj-judge.service
 
 [Mount]

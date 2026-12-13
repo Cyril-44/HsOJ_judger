@@ -220,7 +220,7 @@ func runPreparedInteractiveCase(ctx context.Context, request Request, index int,
 			Command: sandbox.Command{
 				Program: interactorProgram, Args: interactorArgs, Dir: interactorDir,
 				Limits:     interactorLimits(job, test),
-				StderrPath: interactorStderr, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
+				StderrPath: interactorStderr, Stdin: []byte{}, CPU: lease.PeerCPU, HasCPU: true,
 				Mounts: []sandbox.Mount{
 					{Host: interactorDir, Container: interactorDir, ReadOnly: true},
 					{Host: caseDir, Container: caseDir, ReadOnly: true},

@@ -91,7 +91,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	if capacity, ok := w.Service.Runner.(interface{ MaxParallelCases(int) int }); ok {
 		boxes = capacity.MaxParallelCases(1)
 	}
-	pool := scheduler.NewPool(ctx, parallelism, boxes)
+	pool := scheduler.NewPool(ctx, parallelism, boxes, w.Service.TotalMemoryBudgetBytes)
 	w.Service.Pool = pool
 	// Batch contexts only own compilation/files/results. Execution slots always
 	// belong to individual cases, shared across all active submissions.

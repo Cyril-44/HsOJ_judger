@@ -282,7 +282,7 @@ func runPreparedCommunicationCase(ctx context.Context, request Request, index in
 	specs = append(specs, sandbox.ProcessSpec{Name: "interactor", Stdin: aToJudge.reader, Stdout: judgeToA.writer,
 		OnExit: func() { closeAnchors.Do(func() { bInputAnchor.Close(); bOutputAnchor.Close() }) },
 		Command: sandbox.Command{Program: program, Args: args, Dir: interactorDir, Limits: interactorLimits(job, test),
-			StderrPath: checkerStderrPath, Stdin: []byte{}, CPU: lease.CPU, HasCPU: true,
+			StderrPath: checkerStderrPath, Stdin: []byte{}, CPU: lease.PeerCPU, HasCPU: true,
 			Mounts: []sandbox.Mount{{Host: pipesDir, Container: pipesDir, ReadOnly: true}, {Host: interactorDir, Container: interactorDir, ReadOnly: true}},
 		},
 	})

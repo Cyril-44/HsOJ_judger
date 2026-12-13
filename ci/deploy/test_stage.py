@@ -26,6 +26,20 @@ memory = module("memory_budget", "set-memory-budget.py")
 
 
 class MemoryBudgetConfiguration(unittest.TestCase):
+    def test_budget_above_worker_total_rejected_before_restart(self):
+        with tempfile.TemporaryDirectory(prefix="hsoj-memory-") as directory:
+            path = Path(directory) / "judge.env"
+            restart = Mock()
+            for original in (b"", b'JUDGE_TOTAL_MEMORY_BUDGET_BYTES="8589934592"\n'):
+                path.write_bytes(original)
+                with self.assertRaisesRegex(ValueError, "JUDGE_TOTAL_MEMORY_BUDGET_BYTES"):
+                    memory.apply(path, 9 << 30, restart)
+                self.assertEqual(path.read_bytes(), original)
+                restart.assert_not_called()
+            path.write_bytes(b'JUDGE_TOTAL_MEMORY_BUDGET_BYTES="10737418240"\n')
+            memory.apply(path, 9 << 30, restart)
+            restart.assert_called_once_with()
+
     def test_updates_only_budget_and_retains_private_backup(self):
         with tempfile.TemporaryDirectory(prefix="hsoj-memory-") as directory:
             path = Path(directory) / "judge.env"

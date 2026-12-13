@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/cyril/HsOJ_judger/internal/judge"
 	"github.com/cyril/HsOJ_judger/internal/object"
+	"github.com/cyril/HsOJ_judger/internal/safefile"
 )
 
 // FileStore materializes job-scoped named compile/assembly inputs into a
@@ -113,14 +115,20 @@ func safeBaseName(name string) bool {
 }
 
 func copyTrustedToFile(source, destination string, mode os.FileMode) error {
-	data, err := os.ReadFile(source)
+	in, err := os.Open(source)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(destination, data, mode); err != nil {
+	defer in.Close()
+	out, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
 		return err
 	}
-	return os.Chmod(destination, mode)
+	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Chmod(mode)
+	}
+	return errors.Join(err, out.Close())
 }
 
 // stagedCaseFiles holds read-only (0444) paths for one testcase's input and
@@ -290,6 +298,44 @@ func stageFileIOInput(sourcePath, destination string) error {
 	}
 	if err := copyTrustedToFile(sourcePath, destination, 0444); err != nil {
 		return err
+	}
+	return nil
+}
+
+// After the sandbox exits, move its verified output into the private
+// checker directory. Preserve the bounded preview even on output overflow.
+func collectFileIOOutput(source, destination string, limit int64) error {
+	f, err := safefile.Open(source)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
+		return err
+	}
+	if err := os.Rename(source, destination); err != nil {
+		if !errors.Is(err, syscall.EXDEV) {
+			return err
+		}
+		if err := copyOpenedFileLimit(f, destination, 0600, limit); err != nil {
+			return err
+		}
+		return os.Remove(source)
+	}
+	after, err := os.Lstat(destination)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(before, after) {
+		_ = os.Remove(destination)
+		return errors.New("file-io output changed during collection")
+	}
+	if limit > 0 && before.Size() > limit {
+		return errSize
 	}
 	return nil
 }

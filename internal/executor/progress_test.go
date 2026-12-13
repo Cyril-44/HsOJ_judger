@@ -215,7 +215,7 @@ func TestTraditionalParallelExecutionKeepsOutputsCPUsAndLiveTimingSeparate(t *te
 	request.Progress = func(p judge.JobProgress) { live = append(live, p) }
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	request.Pool = scheduler.NewPool(ctx, 2, 16)
+	request.Pool = scheduler.NewPool(ctx, 2, 16, 8<<30)
 	defer request.Pool.Close()
 	result := (TraditionalExecutor{}).Execute(ctx, request)
 	if result.Verdict != judge.VerdictAccepted || len(result.CaseResults) != 2 || runner.invalid || runner.entered != 2 {

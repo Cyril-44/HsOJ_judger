@@ -144,6 +144,10 @@ func copyFileLimit(source, destination string, mode os.FileMode, limit int64) er
 		return err
 	}
 	defer in.Close()
+	return copyOpenedFileLimit(in, destination, mode, limit)
+}
+
+func copyOpenedFileLimit(in *os.File, destination string, mode os.FileMode, limit int64) error {
 	info, err := in.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		return errors.New("source is not regular")

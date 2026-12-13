@@ -131,7 +131,8 @@ def prepare(output, project):
                 "JUDGE_ARTIFACT_BUCKET": "hsoj-judge-artifacts",
                 "JUDGE_S3_ACCESS_KEY": account, "JUDGE_S3_SECRET_KEY": secret,
                 "JUDGE_S3_USE_SSL": "true" if minio.get("use_ssl", False) else "false",
-                "JUDGE_WORK_ROOT": "/var/lib/hsoj-judge/work",
+                "JUDGE_WORK_ROOT": "/var/lib/hsoj-judge-work/worker",
+                "JUDGE_OBJECT_CACHE": "/var/lib/hsoj-judge-work/worker/object-cache",
                 "JUDGE_COMPILE_CACHE": "/var/lib/hsoj-judge/work/compile-cache",
                 "JUDGE_LANGUAGES": "/opt/hsoj-judge/current/configs/languages/languages.json",
                 "JUDGE_TESTLIB_DIR": "/opt/hsoj-judge/current/assets/testlib",
@@ -141,6 +142,9 @@ def prepare(output, project):
     env.pop("JUDGE_ALLOW_INSECURE_SANDBOX", None)
     env.pop("JUDGE_CONSUMER", None)  # hostname + PID identifies each service instance.
     env.setdefault("JUDGE_MAX_MEMORY_BYTES", str(6 << 30))
+    env.setdefault("JUDGE_TOTAL_MEMORY_BUDGET_BYTES", str(8 << 30))
+    env.setdefault("JUDGE_OBJECT_CACHE_MAX_BYTES", str(4 << 30))
+    env.setdefault("JUDGE_OBJECT_CACHE_MAX_ITEMS", "8192")
     write_private(output / "judge.env", environment(env))
     write_private(output / "streams.json", json.dumps(names) + "\n")
     for name in ("hsoj-judge.service", "hsoj-judge-directories.service", "var-lib-hsoj\\x2djudge.mount", "var-lib-isolate.mount", "api-redis.conf"):

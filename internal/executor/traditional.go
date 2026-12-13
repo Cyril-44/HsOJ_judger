@@ -57,12 +57,18 @@ func (TraditionalExecutor) Execute(ctx context.Context, request Request) judge.J
 		}
 	}
 
+	// Finish writing the executable before starting any case. Simultaneously
+	// copying per-case binaries and spawning sandboxes can cause ETXTBSY.
+	program, args, err := stageProgram(build, request.WorkRoot)
+	if err != nil {
+		return terminalResult(job, judge.VerdictSystemError, allCases(job, judge.VerdictSystemError, "prepare program failed"), start, time.Now())
+	}
 	results := runPreparedCases(ctx, request,
 		func(ctx context.Context, index int) (stagedCaseFiles, func(), *judge.CaseResult) {
 			return prepareCaseForRun(ctx, request, index, !job.RunOnly)
 		},
 		func(ctx context.Context, index int, files stagedCaseFiles) judge.CaseResult {
-			return runTraditionalCase(ctx, request, index, build, plan, files)
+			return runTraditionalCase(ctx, request, index, program, args, plan, files)
 		},
 	)
 	return terminalResult(job, overallVerdict(results), results, start, time.Now())
@@ -167,7 +173,7 @@ func compileFromPath(ctx context.Context, request Request, language string, defi
 	return result.Build, result
 }
 
-func runTraditionalCase(ctx context.Context, request Request, index int, build *compiler.FileBuild, plan *checkerPlan, files stagedCaseFiles) (returned judge.CaseResult) {
+func runTraditionalCase(ctx context.Context, request Request, index int, program string, args []string, plan *checkerPlan, files stagedCaseFiles) (returned judge.CaseResult) {
 	job := request.Job
 	test := job.Tests[index]
 	base := caseResult(job, index, test, judge.VerdictRuntimeError, 0)
@@ -205,12 +211,6 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 			return base
 		}
 	}
-	program, args, err := stageProgram(build, caseDir)
-	if err != nil {
-		base.Verdict, base.Message = judge.VerdictSystemError, "prepare program failed"
-		return base
-	}
-
 	lease, err := leaseCPU(ctx, request)
 	if err != nil {
 		base.Verdict, base.Message = judge.VerdictSystemError, "cpu allocation failed"
@@ -219,12 +219,13 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 	defer lease.Release()
 	limits := caseLimits(job, test)
 	args, env, runtimeLimits := contestantRuntime(job.Language, limits, args)
+	programDir := filepath.Join(request.WorkRoot, "program")
 	command := sandbox.Command{
 		Program: program, Args: args, Dir: runDir,
 		Limits: runtimeLimits, Env: env,
 		StdinPath: input, StdoutPath: actual, StderrPath: stderrPath,
 		CPU: lease.CPU, HasCPU: true,
-		Mounts: []sandbox.Mount{{Host: filepath.Join(caseDir, "program"), Container: filepath.Join(caseDir, "program"), ReadOnly: true}},
+		Mounts: []sandbox.Mount{{Host: programDir, Container: programDir, ReadOnly: true}},
 	}
 	if fileIO != nil {
 		// 程序自己打开文件：不给管道 stdin/stdout；运行目录可写，
@@ -238,10 +239,10 @@ func runTraditionalCase(ctx context.Context, request Request, index int, build *
 		if fileIO.Input != fileIO.Output {
 			_ = os.Remove(filepath.Join(runDir, fileIO.Input))
 		}
-		// 把程序写出的输出文件搬到 contestant 输出位置，评测管道不变。
-		if copyErr := copyFileLimit(filepath.Join(runDir, fileIO.Output), actual, 0600, limits.Output()); copyErr != nil {
+		// Keep the original inode when both directories share a filesystem.
+		if moveErr := collectFileIOOutput(filepath.Join(runDir, fileIO.Output), actual, limits.Output()); moveErr != nil {
 			fileIOMissing = true
-			if errors.Is(copyErr, errSize) {
+			if errors.Is(moveErr, errSize) {
 				result.OutputLimit = true
 			}
 		}
@@ -317,8 +318,8 @@ func fetchFailure(err error) string {
 	}
 }
 
-func stageProgram(build *compiler.FileBuild, caseDir string) (string, []string, error) {
-	programDir := filepath.Join(caseDir, "program")
+func stageProgram(build *compiler.FileBuild, root string) (string, []string, error) {
+	programDir := filepath.Join(root, "program")
 	if err := os.MkdirAll(programDir, 0755); err != nil {
 		return "", nil, err
 	}
@@ -363,6 +364,9 @@ func stageProgram(build *compiler.FileBuild, caseDir string) (string, []string, 
 func leaseCPU(ctx context.Context, request Request) (*scheduler.Lease, error) {
 	if request.Allocator == nil {
 		return nil, errors.New("cpu allocator is not configured")
+	}
+	if request.Job.ProblemType == judge.ProblemInteractive || request.Job.ProblemType == judge.ProblemCommunication {
+		return request.Allocator.LeasePair(ctx)
 	}
 	return request.Allocator.Lease(ctx)
 }

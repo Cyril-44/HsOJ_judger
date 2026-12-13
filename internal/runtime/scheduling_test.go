@@ -54,7 +54,7 @@ func (p *casePoolProbe) Execute(ctx context.Context, request executor.Request) j
 		p.t.Error("worker did not supply the global case pool")
 		return judge.JobResult{}
 	}
-	if err := request.Pool.Do(ctx, 1, func(ctx context.Context) {
+	if err := request.Pool.Do(ctx, 1, 512<<20, func(ctx context.Context) {
 		lease, err := request.Allocator.Lease(ctx)
 		if err != nil {
 			p.t.Error(err)
@@ -168,13 +168,13 @@ func (p *compilerCPUProbe) Run(_ context.Context, command sandbox.Command) sandb
 func TestCompilerSharesGlobalCaseSlotAndCPULease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	pool := scheduler.NewPool(ctx, 1, 16)
+	pool := scheduler.NewPool(ctx, 1, 16, 8<<30)
 	defer pool.Close()
 	allocator := scheduler.NewCPUAllocator([]int{5})
 	entered, release := make(chan struct{}), make(chan struct{})
 	caseDone := make(chan error, 1)
 	go func() {
-		caseDone <- pool.Do(ctx, 1, func(ctx context.Context) {
+		caseDone <- pool.Do(ctx, 1, 512<<20, func(ctx context.Context) {
 			lease, err := allocator.Lease(ctx)
 			if err != nil {
 				t.Error(err)

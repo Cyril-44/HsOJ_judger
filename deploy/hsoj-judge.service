@@ -19,8 +19,8 @@ KillMode=control-group
 TimeoutStopSec=60s
 LimitNOFILE=4096
 TasksMax=256
-MemoryHigh=512M
-MemoryMax=768M
+MemoryHigh=1G
+MemoryMax=2G
 # isolate must retain its setuid transition and its own mount/cgroup operations.
 NoNewPrivileges=no
 

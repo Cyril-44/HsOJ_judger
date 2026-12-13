@@ -18,7 +18,11 @@ type scheduledCompiler struct {
 func (r scheduledCompiler) Name() string { return r.runner.Name() }
 func (r scheduledCompiler) Run(ctx context.Context, command sandbox.Command) sandbox.Result {
 	var result sandbox.Result
-	err := r.pool.Do(ctx, 1, func(ctx context.Context) {
+	memory := command.Limits.MemoryBytes
+	if memory == 0 {
+		memory = 512 << 20
+	}
+	err := r.pool.Do(ctx, 1, memory, func(ctx context.Context) {
 		if r.allocator != nil {
 			lease, err := r.allocator.Lease(ctx)
 			if err != nil {

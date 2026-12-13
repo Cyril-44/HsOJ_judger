@@ -107,7 +107,9 @@ sudo systemctl enable --now hsoj-queue-maintenance.timer
 
 `JUDGE_MAX_MEMORY_BYTES` 默认 **6 GiB（6442450944 字节）**，同时检查任务级和测试点级的内存申请。
 它是可接受的单沙箱上限，不会给每题预分配 6 GiB；实际限额仍取题目/测试点配置。
-并发测试点分别消耗内存，应按主机资源设置并发数。
+`JUDGE_TOTAL_MEMORY_BUDGET_BYTES` 默认 **8 GiB（8589934592 字节）**，限制所有提交同时执行的编译和测试点的内存申请之和。单沙箱上限不能超过该值。编译按命令限额计，测试点优先取点级限额。特殊比较器顺序执行，取两者较大的限额。交互题和通信题加计交互器限额。单次请求超过总预算会返回系统错误，剩余预算不足时排队等待。
+
+调度预算用于限制并行度。配置时还要为 Worker、系统、数据库及临时文件留出空间。
 
 现有服务可用已安装的 Worker 直接调整，不必替换二进制：
 
@@ -117,7 +119,7 @@ sudo python3 /home/cyril/HsOJ/judger/deploy/set-memory-budget.py --apply
 
 命令只修改 `/etc/hsoj/judge.env` 的内存预算，保留其他设置；原配置以 `0600` 备份，
 重启失败时自动恢复。成功后输出备份位置和回滚命令。省略 `--apply` 仅预览，
-`--gib` 可指定 6–16 GiB。Worker 主进程的 systemd 内存限额与此独立，保持不变。
+`--gib` 可指定 6–16 GiB。调高前先在 `judge.env` 配置足够的总调度预算。Worker 主进程的 systemd 内存限额独立配置。
 
 ## 日常服务管理
 
@@ -156,14 +158,16 @@ ConditionPathExists=!/etc/systemd/system/hsoj-judge.service
 | MinIO | 独立账户，仅允许 `hsoj-files` 的 `GetObject`、`GetBucketLocation` |
 | Redis | API、Worker、管理员三个账户；关闭匿名访问，仍仅监听回环地址 |
 | Redis 数据范围 | 当前配置的任务、结果、异常记录流和结果去重键；按角色分别授权 |
-| 文件容量 | 工作文件、编译缓存、isolate box 目录共享 2 GiB tmpfs，最多 65536 个 inode |
-| 编译缓存 | 256 MiB、4096 项；计入总容量 |
-| Worker 主进程 | 内存高水位 512 MiB、上限 768 MiB，最多 256 个任务/线程，4096 个文件描述符 |
-| isolate | 保留 setuid 功能；固定 box 900–915；并发测试点数 1 |
+| 工作目录 | 持久磁盘上的 `/var/lib/hsoj-judge-work/worker`，归 Worker 独占 |
+| 测试数据缓存 | 工作目录下的 `object-cache`，默认 4 GiB、8192 项，分别由 `JUDGE_OBJECT_CACHE_MAX_BYTES` 和 `JUDGE_OBJECT_CACHE_MAX_ITEMS` 配置 |
+| 临时挂载 | isolate box 和编译缓存共用 2 GiB tmpfs，最多 65536 个 inode |
+| 编译缓存 | 256 MiB、4096 项，位于 `/var/lib/hsoj-judge/work/compile-cache` |
+| Worker 主进程 | 内存高水位 1 GiB、上限 2 GiB，最多 256 个任务/线程，4096 个文件描述符 |
+| isolate | 保留 setuid 功能，固定 box 900–915，初装默认并行度 1 |
 
 `MemoryMax` 约束 Worker 所在 cgroup；沙箱程序使用 isolate 自己的 cgroup 和逐次资源限额，它不是所有评测进程的总内存限额。isolate 内部 `/tmp` 使用其自己的 tmpfs，并受沙箱内存限额约束。
 
-2 GiB tmpfs 不会预分配全部内存；大型题目超过文件预算时会得到资源不足诊断，原始文件仍在 MinIO。它保留运行编译产物所需的执行能力，使用 `nosuid,nodev`。当前 setuid isolate 不能配合 `NoNewPrivileges=yes`。
+2 GiB tmpfs 不会预分配全部物理内存，冷数据页面可换出到系统 Swap；大型题目超过文件预算时会得到资源不足诊断，原始文件仍在 MinIO。它保留运行编译产物所需的执行能力，使用 `nosuid,nodev`。当前 setuid isolate 不能配合 `NoNewPrivileges=yes`。
 
 挂载覆盖 `/var/lib/isolate` 的原目录，切换前必须没有正在运行的 isolate 程序；原目录内容保留，回滚卸载后恢复可见。工作文件和编译缓存是临时数据，重启后重新生成。业务数据库、桶对象和队列历史保留。
 
@@ -211,7 +215,9 @@ sudo python3 /home/cyril/HsOJ/judger/deploy/install-release.py --activate-stoppe
 
 变更评测消息格式时，先暂停接收新任务，等待就绪队列清空、任务流和结果流的 lag 与 pending 均归零。停止 Worker，再停止 API。启动配套的 API 并通过健康检查后，激活同一契约的 Worker，验证任务投递和结果写回后恢复接收任务。仅移除消息中的协议标记无需迁移 PostgreSQL。不要删除、确认或重建待处理任务和幂等键。出现问题时成对回滚 API 与 Worker。
 
-评测工作目录当前使用 `/var/lib/hsoj-judge/work`，它位于 2 GiB 的 `/var/lib/hsoj-judge` tmpfs；最大 8 个并发、每文件上限 512 MiB 时，临时工作区可能耗尽该 tmpfs。可将 `JUDGE_WORK_ROOT` 改为独立磁盘支持路径 `/var/lib/hsoj-judge-work`（本机 ext4 上、位于 tmpfs 挂载之外）：保持父目录 root 所有，创建子目录归 `hsoj-judge:hsoj-judge` 且模式 `0700`，再更新 `judge.env`。避免使用可能受启动清理策略影响的 `/var/tmp`。完成的作业目录由 Worker 清理；异常退出遗留的目录只能在确认 Worker 已停止后清理。`/var/lib/isolate` 仍是绑定到 `/var/lib/hsoj-judge/boxes` 的 tmpfs，保持现有 isolate 配置及权限；它不会因工作目录迁移而变成磁盘目录，隔离沙箱自身的临时文件仍受其 tmpfs 容量限制。
+部署时将 `JUDGE_WORK_ROOT` 与 `JUDGE_OBJECT_CACHE` 放在同一块独立于 tmpfs 的磁盘上。父目录归 root 所有，Worker 子目录归 `hsoj-judge:hsoj-judge`，权限为 `0700`。对象缓存使用专属目录，启动时会清空重建。运行中按最近使用顺序淘汰未占用对象，同一对象并发请求合并下载。下载前预留容量并检查可用空间，缓存被占满时临时文件另有 1 GiB 总预算。作业结束后清理其私有工作区，异常遗留目录应在 Worker 停止后再处理。
+
+文件 IO 题在同一文件系统内硬链接只读输入，选手程序退出后将校验过的普通输出文件移入判题目录。跨文件系统时流式复制。输出仅保存每文件最多 1 KiB 的预览和元数据。
 
 管理员读取脚本支持 `/etc/default/minio` 中的 `MINIO_ROOT_USER`、`MINIO_ROOT_PASSWORD` 及相应 `_FILE` 配置，也会继续读取 `MINIO_CONFIG_ENV_FILE` 指向的环境文件；限制层数并检查循环引用，不执行 shell 表达式。本机实际凭据来自 `/etc/minio/config.env`。若服务后来使用其他凭据来源，先在 root 独占的 `minio-account.json` 中配置正确管理员身份，再重新执行 `stage.sh`；不要改 Worker 身份字段。创建中途失败时保留账户与记录，使用同一部署包续跑。
 
