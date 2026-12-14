@@ -1,18 +1,27 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 
 	"github.com/cyril/HsOJ_judger/internal/sandbox"
 	"github.com/cyril/HsOJ_judger/internal/scheduler"
 )
 
-// Compilers share the case pool and CPU leases; a different submission's
-// compilation must not run on a CPU currently reserved for a measured case.
+// Compilers always share the case pool's slot and memory limits. With no
+// dedicated compile CPUs they must also share the case CPU leases.
 type scheduledCompiler struct {
 	runner    sandbox.Runner
 	pool      *scheduler.Pool
 	allocator *scheduler.CPUAllocator
+}
+
+func (s JudgeService) scheduledCompiler() scheduledCompiler {
+	return scheduledCompiler{
+		runner:    s.Compiler.Runner,
+		pool:      s.Pool,
+		allocator: cmp.Or(s.CompileAllocator, s.Allocator),
+	}
 }
 
 func (r scheduledCompiler) Name() string { return r.runner.Name() }

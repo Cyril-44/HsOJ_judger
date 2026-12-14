@@ -35,7 +35,21 @@ Worker 在领取测试点时检查是否可跳过，并在拿到执行槽后再�
 
 isolate 池含 16 个 box。普通题预留一个，交互和通信题一次预留两个。编译和所有测试点还共同使用 `JUDGE_TOTAL_MEMORY_BUDGET_BYTES` 调度预算。正在运行的任务释放资源后，等待中的任务才能使用相应资源。实际并行度受执行槽、CPU、box 和内存共同限制。
 
-绑定逻辑 CPU 只约束该 Worker 分派的进程。虚拟机看到的核心组取决于宿主机调度配置。可用 `lscpu -e=CPU,CORE,SOCKET` 检查拓扑，按组各选一个线程，并给系统预留其他核心。例如客体报告 0–1、2–3、4–5、6–7、8–9、10–11 共六对时，可设 `JUDGE_CPUS="2,4,6,8,10"` 与 `JUDGE_MAX_CONCURRENT_CASES=5`。在队列空闲时重启服务，再并发重复同一测试点比较 CPU 用时。物理核独占仍需在宿主机落实。
+### 分离编译与测试点
+
+用 `lscpu -e=CPU,CORE,SOCKET,ONLINE` 和 `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` 核对同核线程。例如虚拟机报告 7 组相邻线程时，可给系统和编译预留前两组，其余每组只使用一个线程。
+
+```dotenv
+JUDGE_CPUS="4,6,8,10,12"
+JUDGE_COMPILE_CPUS="0-3"
+JUDGE_MAX_CONCURRENT_CASES="5"
+```
+
+未设置 `JUDGE_COMPILE_CPUS` 时编译和测试点共用 CPU 分配器。设置后两组编号必须互斥，编译 CPU 必须在 Worker 自身的亲和性范围内。两组仍共用并发、沙箱和内存预算。
+
+部署时可用 systemd 的 `CPUAffinity=0-3` 约束 Worker 主进程。Worker 与 isolate 沙箱所在的 slice 都要允许两组 CPU，例如 `AllowedCPUs=0-4 6 8 10 12`。若将 `system.slice` 和 `user.slice` 限在 0–3，先将 Worker 放入单独的顶层 slice（本机使用 `isolate.slice`）。启动时 Worker 验证能否切换到测试点 CPU，验证结束立即恢复原亲和性。
+
+在队列空闲时重启服务。检查运行中编译器和选手进程的 `/proc/<pid>/status` 中的 `Cpus_allowed_list`，再并发重复同一测试点比较 CPU 用时。虚拟机看到的核心组取决于宿主机调度配置，物理核心独占仍需在宿主机落实。
 
 ## 更新现有系统服务
 

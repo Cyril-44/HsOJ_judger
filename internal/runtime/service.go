@@ -25,6 +25,7 @@ type JudgeService struct {
 	Runner                 sandbox.Runner
 	GroupRunner            sandbox.GroupRunner
 	Allocator              *scheduler.CPUAllocator
+	CompileAllocator       *scheduler.CPUAllocator
 	WorkRoot               string
 	MaxConcurrent          int
 	Progress               func(judge.JobProgress)
@@ -126,7 +127,7 @@ func (s JudgeService) Judge(ctx context.Context, job judge.Job) (result judge.Jo
 	}
 	compilerService := s.Compiler
 	if s.Pool != nil && compilerService.Runner != nil {
-		compilerService.Runner = scheduledCompiler{runner: compilerService.Runner, pool: s.Pool, allocator: s.Allocator}
+		compilerService.Runner = s.scheduledCompiler()
 	}
 	execResult := item.Execute(ctx, executor.Request{
 		Context: ctx, Job: job, WorkRoot: jobRoot, Loader: s.Objects, ObjectCache: s.ObjectCache, Files: store, Compiler: compilerService, Artifacts: s.Artifacts,

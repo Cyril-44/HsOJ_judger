@@ -3,7 +3,10 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestTestlibResolvesTrustedDeploymentVersionLink(t *testing.T) {
@@ -116,6 +119,43 @@ func TestExplicitCPUSelectionAndParallelism(t *testing.T) {
 		if _, err := parseParallelism(raw, len(cpus)); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestSeparateCaseCPUsPreserveWorkerAffinity(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var original unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &original); err != nil {
+		t.Fatal(err)
+	}
+	var cpus []int
+	for i := 0; i < 1024; i++ {
+		if original.IsSet(i) {
+			cpus = append(cpus, i)
+		}
+	}
+	if err := validateCPUs(cpus[:1], cpus[:1]); err == nil {
+		t.Fatal("overlapping CPU sets accepted")
+	}
+	if len(cpus) < 2 {
+		t.Skip("requires two allowed CPUs")
+	}
+	var background unix.CPUSet
+	background.Set(cpus[0])
+	if err := unix.SchedSetaffinity(0, &background); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.SchedSetaffinity(0, &original)
+	if err := validateCPUs(cpus[1:2], nil); err == nil {
+		t.Fatal("shared mode ignored worker affinity")
+	}
+	if err := validateCPUs(cpus[1:2], cpus[:1]); err != nil {
+		t.Fatal(err)
+	}
+	var after unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &after); err != nil || after != background {
+		t.Fatalf("worker affinity changed: %v, %v", after, err)
 	}
 }
 

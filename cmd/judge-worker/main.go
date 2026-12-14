@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -60,8 +61,13 @@ func main() {
 		logger.Error("JUDGE_CPUS is required; refusing to use an unbounded host CPU set")
 		os.Exit(2)
 	}
-	if err := validateCPUs(cpus); err != nil {
-		logger.Error("JUDGE_CPUS is invalid", "error", err)
+	compileCPUs, err := parseCPUs(os.Getenv("JUDGE_COMPILE_CPUS"))
+	if err != nil {
+		logger.Error("JUDGE_COMPILE_CPUS is invalid", "error", err)
+		os.Exit(2)
+	}
+	if err := validateCPUs(cpus, compileCPUs); err != nil {
+		logger.Error("invalid worker CPU assignment", "error", err)
 		os.Exit(2)
 	}
 	maxConcurrent, err := parseParallelism(*parallelOption, len(cpus))
@@ -163,12 +169,17 @@ func main() {
 		logger.Error("testlib configuration failed", "error", err)
 		os.Exit(2)
 	}
+	var compileAllocator *scheduler.CPUAllocator
+	if len(compileCPUs) > 0 {
+		compileAllocator = scheduler.NewCPUAllocator(compileCPUs)
+	}
 	service := runtime.JudgeService{
 		Executors: executorRegistry(), Compiler: compilerService,
 		Objects:     object.NewRegistry(minioLoader),
 		ObjectCache: objectCache,
 		Artifacts:   artifactStore,
-		Runner:      runner, GroupRunner: groupRunner, Allocator: scheduler.NewCPUAllocator(cpus),
+		Runner:      runner, GroupRunner: groupRunner,
+		Allocator: scheduler.NewCPUAllocator(cpus), CompileAllocator: compileAllocator,
 		WorkRoot: workRoot, MaxConcurrent: maxConcurrent,
 		TestlibDir: testlibDir, TestlibSHA: testlibSHA,
 		MaxFileBytes:           resources.fileBytes,
@@ -195,7 +206,7 @@ func main() {
 			return client.SIsMember(checkCtx, workerFreezeSetKey, workerID).Result()
 		},
 	}
-	logger.Info("judge worker started", "cpus", cpus, "parallel_cases", maxConcurrent, "sandbox", sandboxName,
+	logger.Info("judge worker started", "cpus", cpus, "parallel_cases", maxConcurrent, "compile_cpus", compileCPUs, "sandbox", sandboxName,
 		"consumer", consumerName, "max_memory_bytes", service.MaxMemoryBytes,
 		"total_memory_budget_bytes", service.TotalMemoryBudgetBytes, "object_cache_max_bytes", objectCache.MaxBytes(), "object_cache_max_items", objectCache.MaxItems())
 	heartbeat := newWorkerHeartbeat(consumerName, cpus, maxConcurrent, sandboxName, service, time.Now())
@@ -488,10 +499,36 @@ func parseCPUs(value string) ([]int, error) {
 	return cpus, nil
 }
 
-func validateCPUs(cpus []int) error {
-	var allowed unix.CPUSet
-	if err := unix.SchedGetaffinity(0, &allowed); err != nil {
+func validateCPUs(cpus, compileCPUs []int) error {
+	goruntime.LockOSThread()
+	defer goruntime.UnlockOSThread()
+	var original unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &original); err != nil {
 		return fmt.Errorf("read CPU affinity: %w", err)
+	}
+	allowed := original
+	if len(compileCPUs) > 0 {
+		// The worker can inherit a narrower CPUAffinity than the service's
+		// cpuset. Probe the same affinity change taskset will make for cases.
+		var requested unix.CPUSet
+		for _, cpu := range cpus {
+			requested.Set(cpu)
+		}
+		for _, cpu := range compileCPUs {
+			if requested.IsSet(cpu) || !original.IsSet(cpu) {
+				return fmt.Errorf("compile CPU %d must be in the worker affinity and outside JUDGE_CPUS", cpu)
+			}
+		}
+		if err := unix.SchedSetaffinity(0, &requested); err != nil {
+			return fmt.Errorf("probe case CPU affinity: %w", err)
+		}
+		readErr := unix.SchedGetaffinity(0, &allowed)
+		if err := unix.SchedSetaffinity(0, &original); err != nil {
+			return fmt.Errorf("restore worker CPU affinity: %w", err)
+		}
+		if readErr != nil {
+			return fmt.Errorf("read case CPU affinity: %w", readErr)
+		}
 	}
 	for _, cpu := range cpus {
 		if cpu < 0 || cpu >= 1024 || !allowed.IsSet(cpu) {

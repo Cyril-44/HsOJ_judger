@@ -190,7 +190,9 @@ func TestCompilerSharesGlobalCaseSlotAndCPULease(t *testing.T) {
 	}()
 	<-entered
 	probe := &compilerCPUProbe{}
-	compiler := scheduledCompiler{runner: probe, pool: pool, allocator: allocator}
+	service := JudgeService{Pool: pool, Allocator: allocator}
+	service.Compiler.Runner = probe
+	compiler := service.scheduledCompiler()
 	done := make(chan sandbox.Result, 1)
 	go func() { done <- compiler.Run(ctx, sandbox.Command{}) }()
 	select {
@@ -204,5 +206,10 @@ func TestCompilerSharesGlobalCaseSlotAndCPULease(t *testing.T) {
 	}
 	if result := <-done; result.Err != nil || !probe.command.HasCPU || probe.command.CPU != 5 || allocator.Available() != 1 {
 		t.Fatal("compiler CPU lease was missing or not released")
+	}
+	service.CompileAllocator = scheduler.NewCPUAllocator([]int{0})
+	result := service.scheduledCompiler().Run(ctx, sandbox.Command{})
+	if result.Err != nil || !probe.command.HasCPU || probe.command.CPU != 0 || service.CompileAllocator.Available() != 1 {
+		t.Fatal("compiler failed to use and release its dedicated CPU")
 	}
 }
